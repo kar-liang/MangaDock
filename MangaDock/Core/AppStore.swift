@@ -311,7 +311,10 @@ final class AppStore: ObservableObject {
 
         let profile = readProfile(kind)
         let user = profile.username
-        let pass = Keychain.load(account: kind.rawValue) ?? ""
+        // 密码存在 profile.id 名下（老存档 id 为空时才退回类型名）——
+        // 之前这里写死 kind.rawValue，多地址探测一直拿空密码撞 401，
+        // 永远探不出可用地址，只能回退第一条。
+        let pass = Keychain.load(account: profile.id.isEmpty ? kind.rawValue : profile.id) ?? ""
         let found: URL? = await withTaskGroup(of: URL?.self) { group in
             for url in urls {
                 group.addTask {
@@ -469,6 +472,62 @@ final class AppStore: ObservableObject {
     /// 按账号构造客户端（文件页切换源时用）。
     func client(for account: AccountRef) -> RemoteClient? {
         client(kind: account.kind, profile: account.profile)
+    }
+
+    enum AccountPingResult {
+        case online
+        case offline
+        /// 服务器明确回了 401/403：凭据不对，再探也是错的
+        case authFailed
+    }
+
+    /// 资源库卡片的在线探测：逐条地址试，任意一条通就算在线。
+    ///
+    /// 凭据错误时所有地址都会 401，遇到就停 —— 反复撞只会喂大
+    /// 服务器的登录失败计数（NAS 的自动封锁、公益站的风控都数这个）。
+    /// 节流和熔断在 `ServerStatusStore` 那边，这里只管「这一次探的结果」。
+    func pingAccount(_ account: AccountRef) async -> AccountPingResult {
+        let profile = account.profile
+        var urls = profile.lines.compactMap { Self.normalizedURL($0) }
+        guard !urls.isEmpty else { return .offline }
+
+        let isActive = profile.id == activeAccountID(account.kind)
+        if isActive, let cached = activeURLs[account.kind] {
+            urls = [cached] + urls.filter { $0 != cached }
+        }
+
+        let pass = Keychain.load(account: profile.id.isEmpty ? account.kind.rawValue : profile.id) ?? ""
+        var sawAuthFailure = false
+        for url in urls {
+            let client: RemoteClient = account.kind == .webdav
+                ? WebDAVClient(username: profile.username, password: pass, baseURL: url, timeout: 8)
+                : KomgaClient(baseURL: url, username: profile.username, password: pass, timeout: 8)
+            do {
+                try await client.ping()
+                if isActive {
+                    activeURLs[account.kind] = url
+                    setLastGood(url, for: account.kind)
+                }
+                return .online
+            } catch {
+                if Task.isCancelled { return .offline }
+                if Self.isAuthError(error) {
+                    sawAuthFailure = true
+                    break
+                }
+            }
+        }
+        return sawAuthFailure ? .authFailed : .offline
+    }
+
+    nonisolated static func isAuthError(_ error: Error) -> Bool {
+        if let e = error as? WebDAVError, case .badStatus(let code) = e {
+            return code == 401 || code == 403
+        }
+        if let e = error as? KomgaError, case .status(let code) = e {
+            return code == 401 || code == 403
+        }
+        return false
     }
 
     /// 某个账号的根目录。

@@ -6,6 +6,9 @@ final class FolderLoader: ObservableObject {
     @Published var items: [WebDAVItem] = []
     @Published var isLoading = true
     @Published var errorMessage: String?
+    /// 上一次 load 的网络刷新是否真的成功了（有缓存兜底时 errorMessage 也为 nil，
+    /// 光看它分不清「服务器在线」和「在看旧缓存」）。资源库的在线点靠这个。
+    private(set) var lastLoadFromNetwork = false
 
     /// 目录列表两级缓存：内存 → 磁盘 → 网络。
     ///
@@ -56,8 +59,10 @@ final class FolderLoader: ObservableObject {
             Self.remember(key, fresh)
             Self.writeDisk(key, fresh)
             isLoading = false
+            lastLoadFromNetwork = true
         } catch {
             isLoading = false
+            lastLoadFromNetwork = false
             // 有缓存就留着内容（离线也能翻），没有才报错
             if cached == nil {
                 errorMessage = NetErrorText.friendly(error)

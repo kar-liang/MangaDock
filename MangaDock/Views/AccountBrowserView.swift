@@ -164,5 +164,10 @@ struct AccountBrowserView: View {
             return
         }
         await loader.load(url: root, client: store.client(for: account))
+        // 目录从网络读出来了就是最硬的在线证据：直接点绿资源库的卡片，
+        // 省掉一次专门的探测请求。（看缓存不算，服务器可能已经关了。）
+        if loader.lastLoadFromNetwork {
+            ServerStatusStore.shared.markOnline(account.id)
+        }
     }
 }

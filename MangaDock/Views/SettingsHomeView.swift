@@ -8,21 +8,10 @@ struct SettingsHomeView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var downloads = DownloadStore.shared
     @ObservedObject private var diagLog = DiagLog.shared
+    @ObservedObject private var updater = Updater.shared
 
     var body: some View {
         List {
-            Section {
-                NavigationLink {
-                    ServerSettingsView(initialSetup: false)
-                } label: {
-                    row(icon: store.serverKind.icon,
-                        title: "\(store.serverKind.title) 服务器",
-                        detail: serverSummary)
-                }
-            } footer: {
-                Text("当前使用 WebDAV 还是 Komga、地址和账号、连接诊断都在这里。两套配置分开保存。")
-            }
-
             Section {
                 NavigationLink {
                     ReadingSettingsView()
@@ -66,7 +55,10 @@ struct SettingsHomeView: View {
                     UpdateSettingsView()
                 } label: {
                     row(icon: "arrow.down.circle", title: "检查更新",
-                        detail: AppVersion.short)
+                        detail: updater.hasUpdate
+                            ? "有新版 \(updater.availableVersion ?? "")"
+                            : AppVersion.short,
+                        detailColor: updater.hasUpdate ? .orange : .secondary)
                 }
 
                 NavigationLink {
@@ -82,24 +74,6 @@ struct SettingsHomeView: View {
         .libraryNavigation()
     }
 
-    private var serverSummary: String {
-        let kinds = store.configuredKinds
-        if kinds.isEmpty { return "未配置" }
-        if kinds.count > 1 {
-            let names = kinds.map { kind -> String in
-                let custom = store.savedProfile(kind).displayName
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return custom.isEmpty ? kind.title : custom
-            }
-            return names.joined(separator: " + ")
-        }
-        let kind = kinds[0]
-        let host = store.baseURL(for: kind)?.host ?? "未配置"
-        let name = store.savedProfile(kind).displayName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? host : "\(name) · \(host)"
-    }
-
     private var downloadSummary: String {
         downloads.records.isEmpty ? "无" : "\(downloads.records.count) 章 · \(downloads.formattedSize)"
     }
@@ -109,7 +83,8 @@ struct SettingsHomeView: View {
         return SyncService.lastSyncDate.map { $0.formatted(date: .omitted, time: .shortened) } ?? "从未"
     }
 
-    private func row(icon: String, title: String, detail: String?) -> some View {
+    private func row(icon: String, title: String, detail: String?,
+                     detailColor: Color = .secondary) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.system(size: 15))
@@ -120,7 +95,7 @@ struct SettingsHomeView: View {
             if let detail, !detail.isEmpty {
                 Text(detail)
                     .font(.footnote)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(detailColor)
                     .lineLimit(1)
             }
         }

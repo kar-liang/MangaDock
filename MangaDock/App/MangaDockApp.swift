@@ -46,9 +46,7 @@ struct RootView: View {
                     LaunchSplashView()
                 }
             } else {
-                NavigationStack {
-                    ServerSettingsView(initialSetup: true)
-                }
+                FirstRunView()
             }
         }
         // 封面加载中：加载圈 overlay 挂在书架上，封面加载完才消失。
@@ -72,6 +70,9 @@ struct RootView: View {
             // 拖成几秒的黑屏。书架本身有本地缓存，先用旧的完全没问题。
             probed = true
             await store.pullSync()
+            // 更新检查放最后且不阻塞：6 小时节流、失败静默，
+            // 有新版只在设置页「检查更新」那行标一下。
+            await Updater.shared.checkSilentlyIfStale()
         }
     }
 }

@@ -58,7 +58,9 @@ final class KomgaClient: RemoteClient {
     }
 
     func ping() async throws {
-        _ = try await get("/api/v1/libraries")
+        // 只问「我是谁」：返回小、照样验凭据。以前拉整个库列表，
+        // 对公益站这类别人的服务器没必要每次探测都让它查一遍库。
+        _ = try await get("/api/v1/users/me")
     }
 
     func data(for url: URL) async throws -> Data {

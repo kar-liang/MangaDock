@@ -3,20 +3,12 @@ import UIKit
 
 /// 设置 → 检查更新。
 ///
-/// iOS 装包这件事 App 自己做不了（没有开发者账号，也没有静默安装的口子），
-/// 所以这一页只做到「把 IPA 抓到本机 + 拉起分享面板」，签名安装交给
-/// SideStore / AltStore / 自签工具。
+/// 版本信息来自 GitHub Release。iOS 装包这件事 App 自己做不了，
+/// 所以这一页只做到「把 IPA 抓到本机 + 拉起分享面板」，
+/// 签名安装交给 LcSign / SideStore / AltStore。
 struct UpdateSettingsView: View {
-    @EnvironmentObject private var store: AppStore
     @ObservedObject private var updater = Updater.shared
-
-    @State private var customManifest = UserDefaults.standard.string(forKey: Updater.manifestKey) ?? ""
-    @State private var showAdvanced = false
     @State private var sharing: URL?
-
-    private var base: URL? {
-        store.savedProfile(.webdav).lines.first.flatMap { AppStore.normalizedURL($0) }
-    }
 
     var body: some View {
         Form {
@@ -26,7 +18,7 @@ struct UpdateSettingsView: View {
                     LabeledContent("上次检查", value: last.formatted(date: .omitted, time: .shortened))
                 }
                 Button {
-                    Task { await updater.check(store: store) }
+                    Task { await updater.check(manual: true) }
                 } label: {
                     HStack {
                         Text("检查更新")
@@ -36,38 +28,13 @@ struct UpdateSettingsView: View {
                 }
                 .disabled(isBusy)
             } footer: {
-                Text("清单和 IPA 放在 WebDAV 服务器上，和 Android 的更新目录共用一套账号。")
+                Text("版本信息来自 GitHub Release。启动时会自动静默检查一次（6 小时内不重复），有新版会在设置页标出来。")
             }
 
             statusSection
-
-            Section {
-                DisclosureGroup("更新清单地址", isExpanded: $showAdvanced) {
-                    TextField(Updater.suggestedManifestText(base: base), text: $customManifest)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .font(.footnote)
-                    Button("恢复默认地址") {
-                        customManifest = ""
-                        UserDefaults.standard.removeObject(forKey: Updater.manifestKey)
-                    }
-                    .font(.footnote)
-                }
-            } footer: {
-                Text("留空就用默认地址：和当前 WebDAV 同一台主机下的 \(Updater.updatesPath)/\(Updater.manifestFileName)。改完记得回来点检查。")
-            }
         }
         .navigationTitle("检查更新")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: customManifest) { _, value in
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                UserDefaults.standard.removeObject(forKey: Updater.manifestKey)
-            } else {
-                UserDefaults.standard.set(trimmed, forKey: Updater.manifestKey)
-            }
-        }
         .sheet(item: Binding(get: { sharing.map { ShareItem(url: $0) } },
                              set: { if $0 == nil { sharing = nil } })) { item in
             ActivityView(items: [item.url])
@@ -95,7 +62,7 @@ struct UpdateSettingsView: View {
             Section {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("正在读清单…").font(.footnote).foregroundStyle(.secondary)
+                    Text("正在问 GitHub…").font(.footnote).foregroundStyle(.secondary)
                 }
             }
 
@@ -107,21 +74,27 @@ struct UpdateSettingsView: View {
 
         case .found(let info):
             Section {
-                LabeledContent("最新版本", value: "\(info.versionName) (\(info.build))")
+                LabeledContent("最新版本", value: info.versionName)
+                if let publishedAt = info.publishedAt {
+                    LabeledContent("发布于", value: publishedAt.formatted(date: .abbreviated, time: .omitted))
+                }
+                if let size = info.size {
+                    LabeledContent("大小", value: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                }
                 if !info.notes.isEmpty {
                     Text(info.notes)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
                 Button {
-                    Task { await updater.download(store: store) }
+                    Task { await updater.download() }
                 } label: {
                     Label("下载 IPA", systemImage: "arrow.down.circle")
                 }
             } header: {
                 Text("有新版本")
             } footer: {
-                Text("下载完会存到本机，然后拉起分享面板：可以「存储到文件」，再用 SideStore / AltStore 自签安装。")
+                Text("下载完会存到本机，然后拉起分享面板：可以「存储到文件」，再用 LcSign / SideStore 自签安装。")
             }
 
         case .downloading(let progress):
@@ -136,6 +109,9 @@ struct UpdateSettingsView: View {
                         ProgressView()
                         Text("正在下载…").font(.footnote).foregroundStyle(.secondary)
                     }
+                }
+                Button("取消下载", role: .destructive) {
+                    updater.cancelDownload()
                 }
             }
 
@@ -152,7 +128,7 @@ struct UpdateSettingsView: View {
                     Label("存储到「文件」/ 分享", systemImage: "square.and.arrow.up")
                 }
                 Button {
-                    Task { await updater.check(store: store) }
+                    Task { await updater.check(manual: true) }
                 } label: {
                     Text("重新检查").font(.footnote)
                 }
@@ -168,7 +144,10 @@ struct UpdateSettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Button("重试") {
-                    Task { await updater.check(store: store) }
+                    Task { await updater.check(manual: true) }
+                }
+                if let url = URL(string: "https://github.com/kar-liang/MangaDock/releases/latest") {
+                    Link("在浏览器打开 Release 页", destination: url)
                 }
             }
         }

@@ -35,6 +35,10 @@ struct AddServerView: View {
     @State private var testing = false
     @State private var message: String?
     @State private var isError = false
+    /// 每个地址的失败原因，逐条列出来（拼成一行看不出卡在哪一层）
+    @State private var failures: [String] = []
+    @State private var diagResults: [NetDiagnostics.Result] = []
+    @State private var diagRunning = false
     @State private var loaded = false
 
     private var isEditing: Bool { editing != nil }
@@ -74,6 +78,7 @@ struct AddServerView: View {
                         TextField("Port (可选)", text: $port)
                             .keyboardType(.numberPad)
                     }
+                    portChips
                     Toggle("https", isOn: $useHTTPS)
 
                     ForEach(extraAddresses.indices, id: \.self) { index in
@@ -155,6 +160,57 @@ struct AddServerView: View {
                             .font(.footnote)
                             .foregroundStyle(isError ? .red : .green)
                     }
+
+                    ForEach(failures, id: \.self) { failure in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.red)
+                                .font(.footnote)
+                            Text(failure)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let hint = failureHint {
+                        Text(hint)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                // 诊断走 WebDAV 的 PROPFIND / 证书 / 同端口那套，Komga 下没意义。
+                // 以前在设置页的服务器窗口里，那个窗口 3.6 移除了，诊断搬来这里。
+                if kind == .webdav {
+                    Section {
+                        Button {
+                            Task { await runDiagnostics() }
+                        } label: {
+                            HStack {
+                                Text(diagRunning ? "诊断中…" : "连接诊断")
+                                Spacer()
+                                if diagRunning { ProgressView() }
+                            }
+                        }
+                        .disabled(diagRunning || builtAddress.isEmpty)
+
+                        ForEach(diagResults) { result in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .foregroundColor(result.ok ? .green : .red)
+                                    Text(result.title).font(.footnote)
+                                }
+                                Text(result.detail)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    } header: {
+                        Text("网络")
+                    } footer: {
+                        Text("诊断会分别用「当前设置」「忽略证书校验」「HTTP 同端口」连一次服务器，直接告诉你卡在哪一层。")
+                    }
                 }
             }
             .navigationTitle(isEditing ? "编辑 \(kind.title)" : kind.title)
@@ -173,6 +229,9 @@ struct AddServerView: View {
                 }
             }
             .onAppear(perform: loadExisting)
+            .onChange(of: host) { _, newValue in
+                autoSplitPastedAddress(newValue)
+            }
             .interactiveDismissDisabled(testing)
         }
     }
@@ -187,6 +246,73 @@ struct AddServerView: View {
             content()
                 .multilineTextAlignment(.leading)
         }
+    }
+
+    /// 常见端口一键填：群晖 WebDAV 5005/5006，Komga 默认 25600。
+    @ViewBuilder
+    private var portChips: some View {
+        let chips: [(String, String)] = kind == .webdav
+            ? [("5005", "5005"), ("5006", "5006"), ("默认", "")]
+            : [("25600", "25600"), ("默认", "")]
+        HStack(spacing: 8) {
+            Text("")
+                .frame(width: 52)
+            ForEach(chips, id: \.0) { chip in
+                Button {
+                    port = chip.1
+                } label: {
+                    Text(chip.0)
+                        .font(.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(port == chip.1 ? Color.accentColor.opacity(0.18)
+                                                   : Color(.tertiarySystemFill),
+                                    in: Capsule())
+                        .foregroundStyle(port == chip.1 ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// 在「主机」里粘了整条地址（带 scheme 或路径）就自动拆到四段里，
+    /// 不用手动把 http://192.168.1.10:5005/dav/Comics 掰开填。
+    private func autoSplitPastedAddress(_ value: String) {
+        guard value.contains("://") || value.contains("/") else { return }
+        let parts = Self.split(value)
+        // 拆完主机里不再有 :// 或 /，onChange 再触发也不会循环
+        useHTTPS = parts.secure
+        host = parts.host
+        port = parts.port
+        path = parts.path
+    }
+
+    /// 按失败原因给一句对症提示。failures 里带的是 NetErrorText 的友好文案，
+    /// 含状态码数字，靠子串匹配就够了。
+    private var failureHint: String? {
+        guard isError, !failures.isEmpty else { return nil }
+        let joined = failures.joined(separator: " ")
+        if joined.contains("401") || joined.contains("403") {
+            return "401/403 多半是账号或密码不对：注意大小写；服务器开了两步验证的话，要用应用专用密码。"
+        }
+        if joined.contains("404") {
+            return "404 多半是路径不对：核对「路径」是不是漫画所在目录，Komga 不要带 /api。"
+        }
+        if joined.contains("405") {
+            return "405 说明这个地址不是 WebDAV 服务，检查是不是填成了网页后台的地址。"
+        }
+        if joined.contains("TLS") {
+            return "证书这一层没过：自签名证书先去设置里开「信任自签名证书」，或用下面的连接诊断看细节。"
+        }
+        return nil
+    }
+
+    private func runDiagnostics() async {
+        diagRunning = true
+        diagResults = []
+        diagResults = await NetDiagnostics.run(builtAddress)
+        diagRunning = false
     }
 
     private var addressFooter: String {
@@ -276,6 +402,7 @@ struct AddServerView: View {
         }
         testing = true
         message = nil
+        failures = []
 
         let outcome = await ServerProbe.test(kind: kind,
                                              address: addresses,
@@ -284,6 +411,7 @@ struct AddServerView: View {
         testing = false
         message = outcome.summary
         isError = !outcome.isOK
+        failures = outcome.failures
         guard outcome.isOK else { return }
 
         // 只存连得上的地址，免得以后每次启动都白等一轮超时

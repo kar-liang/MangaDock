@@ -7,15 +7,17 @@ import SwiftUI
 /// 点卡片才进到那台服务器自己的浏览页（`AccountBrowserView`）。
 struct ResourceLibraryView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var statusStore = ServerStatusStore.shared
 
     @State private var query = ""
+    @State private var path: [NavTarget] = []
     /// 弹哪个表单。**两个 sheet 修饰符挂在同一个 View 上时只会有最后一个生效**，
     /// 所以「新增」和「编辑」合并成一个 enum 状态。
     @State private var sheet: SheetTarget?
+    /// 新增保存成功后要直达的账号，等 sheet 收起再推页
+    @State private var pendingOpenID: String?
     /// 等待确认删除的账号
     @State private var pendingDelete: AppStore.AccountRef?
-    /// 每台服务器的在线状态。nil = 还没测
-    @State private var online: [String: Bool] = [:]
     @State private var toast: String?
 
     private enum SheetTarget: Identifiable {
@@ -49,7 +51,7 @@ struct ResourceLibraryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if all.isEmpty {
@@ -65,7 +67,9 @@ struct ResourceLibraryView: View {
                             ForEach(filtered) { account in
                                 NavigationLink(value: NavTarget.account(account)) {
                                     ResourceCard(account: account,
-                                                 online: online[account.id])
+                                                 status: statusStore.status(for: account.id),
+                                                 probing: statusStore.probing.contains(account.id),
+                                                 isCurrent: isCurrent(account))
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
@@ -114,17 +118,20 @@ struct ResourceLibraryView: View {
                     .accessibilityLabel("添加服务器")
                 }
             }
+            .refreshable {
+                await statusStore.probe(accounts: all, store: store, force: true)
+            }
             .libraryNavigation()
             .overlay(alignment: .top) { toastView }
-            .sheet(item: $sheet) { target in
+            .sheet(item: $sheet, onDismiss: sheetDismissed) { target in
                 switch target {
                 case .add(let kind):
-                    AddServerView(kind: kind) { _ in
-                        Task { await probeAll() }
+                    AddServerView(kind: kind) { id in
+                        pendingOpenID = id
                     }
                 case .edit(let account):
-                    AddServerView(kind: account.kind, editing: account) { _ in
-                        Task { await probeAll() }
+                    AddServerView(kind: account.kind, editing: account) { id in
+                        statusStore.resetAfterEdit(id)
                     }
                 }
             }
@@ -139,7 +146,7 @@ struct ResourceLibraryView: View {
                         if !store.removeAccount(id: account.id, kind: account.kind) {
                             showToast("至少要留一台服务器")
                         } else {
-                            online[account.id] = nil
+                            statusStore.forget(account.id)
                             showToast("已删除「\(account.title)」")
                         }
                     }
@@ -149,8 +156,26 @@ struct ResourceLibraryView: View {
             } message: {
                 Text("只删配置和密码，服务器上的漫画文件不受影响。")
             }
-            .task { await probeAll() }
+            .task { await statusStore.probe(accounts: all, store: store, force: false) }
         }
+    }
+
+    /// 打开 App 时默认看的那套：当前类型 + 该类型的当前账号。
+    private func isCurrent(_ account: AppStore.AccountRef) -> Bool {
+        account.kind == store.serverKind
+            && account.id == store.activeAccountID(account.kind)
+    }
+
+    /// 表单收起后：新增的直接进那台服务器的浏览页（刚连通测试过，
+    /// 顺手点绿，不用再探一次）；编辑过的重测一次。
+    private func sheetDismissed() {
+        if let id = pendingOpenID,
+           let account = store.allAccounts.first(where: { $0.id == id }) {
+            statusStore.markOnline(id)
+            path.append(.account(account))
+        }
+        pendingOpenID = nil
+        Task { await statusStore.probe(accounts: all, store: store, force: false) }
     }
 
     // MARK: - 本地文件
@@ -241,54 +266,35 @@ struct ResourceLibraryView: View {
         }
     }
 
-    // MARK: - 探测在线状态
-
-    /// 每台服务器打一次 ping，卡片角上的点据此变色。
-    /// 先把 client 在主线程取出来，再把「只发请求」的部分丢进 task group 并行跑。
-    @MainActor
-    private func probeAll() async {
-        let targets: [(String, RemoteClient?)] = all.map { ($0.id, store.client(for: $0)) }
-        guard !targets.isEmpty else { return }
-        await withTaskGroup(of: (String, Bool).self) { group in
-            for (id, client) in targets {
-                guard let client else {
-                    group.addTask { (id, false) }
-                    continue
-                }
-                group.addTask {
-                    (id, (try? await client.ping()) != nil)
-                }
-            }
-            for await (id, ok) in group {
-                online[id] = ok
-            }
-        }
-    }
 }
 
 // MARK: - 卡片
 
 private struct ResourceCard: View {
     let account: AppStore.AccountRef
-    let online: Bool?
+    let status: ServerStatusStore.Status
+    let probing: Bool
+    let isCurrent: Bool
 
     private var accent: Color {
         account.kind == .webdav ? .blue : .green
     }
 
     private var dotColor: Color {
-        switch online {
-        case .some(true): return .green
-        case .some(false): return .red.opacity(0.7)
-        case .none: return Color.secondary.opacity(0.35)
+        switch status {
+        case .online: return .green
+        case .offline: return .red.opacity(0.7)
+        case .authFailed: return .orange
+        case .unknown: return Color.secondary.opacity(0.35)
         }
     }
 
     private var statusText: String {
-        switch online {
-        case .some(true): return "在线"
-        case .some(false): return "连不上"
-        case .none: return "未检测"
+        switch status {
+        case .online: return "在线"
+        case .offline: return "连不上"
+        case .authFailed: return "凭据有问题"
+        case .unknown: return probing ? "检测中" : "未检测"
         }
     }
 
@@ -325,10 +331,18 @@ private struct ResourceCard: View {
                 Text(account.kind.title)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                if isCurrent {
+                    Text("当前")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
                 Spacer(minLength: 0)
                 Text(statusText)
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(status == .authFailed ? Color.orange : .tertiary)
             }
         }
         .padding(12)
