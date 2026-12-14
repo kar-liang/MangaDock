@@ -342,7 +342,7 @@ private struct ResourceCard: View {
                 Spacer(minLength: 0)
                 Text(statusText)
                     .font(.caption2)
-                    .foregroundStyle(status == .authFailed ? Color.orange : .tertiary)
+                    .foregroundStyle(status == .authFailed ? Color.orange : Color(.tertiaryLabel))
             }
         }
         .padding(12)
