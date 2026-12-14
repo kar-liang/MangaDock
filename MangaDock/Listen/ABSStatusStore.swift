@@ -56,7 +56,7 @@ final class ABSStatusStore: ObservableObject {
         guard !probing.contains(id) else { return }
         if !force {
             if statuses[id] == .authFailed { return }
-            let interval = ServerStatusStore.probeInterval(failures: failureCounts[id] ?? 0)
+            let interval = ServerStatusStore.probeInterval(failureStreak: failureCounts[id] ?? 0)
             if let last = lastProbeAt[id], Date().timeIntervalSince(last) < interval {
                 return
             }

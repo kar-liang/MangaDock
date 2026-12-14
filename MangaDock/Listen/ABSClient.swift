@@ -77,7 +77,8 @@ final class ABSClient {
         if let token, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        request.setValue("MangaDock/\(Updater.currentVersion)", forHTTPHeaderField: "User-Agent")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.7"
+        request.setValue("MangaDock/\(version)", forHTTPHeaderField: "User-Agent")
         return request
     }
 
