@@ -34,17 +34,37 @@ final class ABSClient {
     enum ABSError: LocalizedError, Equatable {
         case authFailed
         case http(Int)
-        case badResponse
+        /// 解析失败时带上出错字段路径，界面上能直接看出是哪个字段对不上
+        case badResponse(String)
         case sessionExpired
 
         var errorDescription: String? {
             switch self {
             case .authFailed: return "账号或密码不对（401）"
             case .http(let code): return "服务器返回 \(code)"
-            case .badResponse: return "服务器返回了看不懂的内容"
+            case .badResponse(let detail):
+                return detail.isEmpty ? "服务器返回了看不懂的内容"
+                    : "服务器返回了看不懂的内容（\(detail)）"
             case .sessionExpired: return "播放会话已失效"
             }
         }
+    }
+
+    /// 把 DecodingError 压成一句可读的字段路径，如 media.metadata.narrators
+    static func decodeDetail(_ error: Error) -> String {
+        guard let decodingError = error as? DecodingError else { return "" }
+        let context: DecodingError.Context
+        switch decodingError {
+        case .typeMismatch(_, let ctx), .valueNotFound(_, let ctx),
+             .keyNotFound(_, let ctx), .dataCorrupted(let ctx):
+            context = ctx
+        @unknown default:
+            return ""
+        }
+        let path = context.codingPath.map { key in
+            key.intValue.map { "[\($0)]" } ?? key.stringValue
+        }.joined(separator: ".")
+        return path.isEmpty ? context.debugDescription : path
     }
 
     // MARK: - 认证恢复的纯逻辑（抽出来给测试钉死顺序）
@@ -84,7 +104,7 @@ final class ABSClient {
 
     private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw ABSError.badResponse }
+        guard let http = response as? HTTPURLResponse else { throw ABSError.badResponse("") }
         return (data, http)
     }
 
@@ -120,7 +140,7 @@ final class ABSClient {
             do {
                 return try JSONDecoder().decode(T.self, from: data)
             } catch {
-                throw ABSError.badResponse
+                throw ABSError.badResponse(Self.decodeDetail(error))
             }
         }
     }
@@ -136,7 +156,7 @@ final class ABSClient {
             do {
                 return try JSONDecoder().decode(T.self, from: data)
             } catch {
-                throw ABSError.badResponse
+                throw ABSError.badResponse(Self.decodeDetail(error))
             }
         }
     }
@@ -164,7 +184,7 @@ final class ABSClient {
     static func checkServer(base: URL) async throws -> ABSStatusResponse {
         var text = base.absoluteString
         while text.hasSuffix("/") { text.removeLast() }
-        guard let url = URL(string: text + "/status") else { throw ABSError.badResponse }
+        guard let url = URL(string: text + "/status") else { throw ABSError.badResponse("") }
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -174,7 +194,7 @@ final class ABSClient {
         do {
             return try JSONDecoder().decode(ABSStatusResponse.self, from: data)
         } catch {
-            throw ABSError.badResponse
+            throw ABSError.badResponse("")
         }
     }
 
@@ -194,7 +214,7 @@ final class ABSClient {
             adopt(user)
             return user
         } catch {
-            throw ABSError.badResponse
+            throw ABSError.badResponse("")
         }
     }
 
@@ -208,7 +228,7 @@ final class ABSClient {
             let user = try JSONDecoder().decode(ABSRefreshResponse.self, from: data).user
             adopt(user)
         } catch {
-            throw ABSError.badResponse
+            throw ABSError.badResponse("")
         }
     }
 

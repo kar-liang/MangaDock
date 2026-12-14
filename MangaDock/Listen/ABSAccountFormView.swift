@@ -203,8 +203,8 @@ struct ABSAccountFormView: View {
                 return "\(stage)失败：用户名或密码不对"
             case .http(let code):
                 return "\(stage)失败：服务器返回 \(code)\(code == 404 ? "，路径可能不对" : "")"
-            case .badResponse:
-                return "\(stage)失败：服务器返回了看不懂的内容，地址可能指错了服务"
+            case .badResponse(let detail):
+                return "\(stage)失败：服务器返回了看不懂的内容\(detail.isEmpty ? "，地址可能指错了服务" : "（\(detail)）")"
             case .sessionExpired:
                 return "\(stage)失败：会话失效"
             }

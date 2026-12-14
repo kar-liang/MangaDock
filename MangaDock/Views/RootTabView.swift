@@ -105,13 +105,15 @@ private struct ListenAccessoryModifier: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.tabViewBottomAccessory {
-                miniPlayer
-            }
-        } else {
-            content.safeAreaInset(edge: .bottom) {
-                if listenEngine.hasBook {
+        // 没书时整个配件都不挂：iOS 26 的 tabViewBottomAccessory 内容为空
+        // 也会留一条空玻璃条（3.7 真机截图实证），必须按 hasBook 挂载
+        if listenEngine.hasBook {
+            if #available(iOS 26.0, *) {
+                content.tabViewBottomAccessory {
+                    miniPlayer
+                }
+            } else {
+                content.safeAreaInset(edge: .bottom) {
                     miniPlayer
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
@@ -120,6 +122,8 @@ private struct ListenAccessoryModifier: ViewModifier {
                         .padding(.bottom, 4)
                 }
             }
+        } else {
+            content
         }
     }
 

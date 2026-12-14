@@ -103,6 +103,51 @@ final class ABSModelsTests: XCTestCase {
         XCTAssertEqual(ABSResume.startTime(playCurrentTime: 90, serverProgress: finished), 0)
     }
 
+    // MARK: - 真实书库的野形状（3.8 回归：探针书 narrators 全空，坑没暴露）
+
+    func testDetailNarratorsAreStrings() throws {
+        // ABS 详情里 narrators 是字符串数组，不是 {id,name} 对象数组
+        let json = """
+        {"id":"i1","libraryId":"l1","media":{
+          "metadata":{"title":"书","authors":[{"id":"a1","name":"作者"}],
+                      "narrators":["演播者甲","演播者乙"],
+                      "series":[{"id":"s1","name":"系列","sequence":2}],
+                      "publishedYear":2020,"genres":["小说"]},
+          "duration":3600,
+          "chapters":[{"id":0,"start":0,"end":1800,"title":"一"},{"start":1800,"end":3600}],
+          "audioFiles":[{"index":1,"ino":"123","duration":3600}]
+        }}
+        """
+        let detail = try JSONDecoder().decode(ABSBookDetail.self, from: Data(json.utf8))
+        XCTAssertEqual(detail.narratorText, "演播者甲、演播者乙")
+        XCTAssertEqual(detail.authorText, "作者")
+        XCTAssertEqual(detail.media.metadata.series.first?.sequence, "2")
+        XCTAssertEqual(detail.media.metadata.publishedYear, "2020")
+        XCTAssertEqual(detail.media.chapters.count, 2)
+        XCTAssertEqual(detail.media.chapters[1].title, "")
+    }
+
+    func testDetailMissingOptionalFields() throws {
+        let json = """
+        {"id":"i2","libraryId":"l1","media":{"metadata":{"authors":[{"name":"无 id 作者"}]}}}
+        """
+        let detail = try JSONDecoder().decode(ABSBookDetail.self, from: Data(json.utf8))
+        XCTAssertEqual(detail.title, "未命名")
+        XCTAssertEqual(detail.authorText, "无 id 作者")
+        XCTAssertTrue(detail.media.chapters.isEmpty)
+        XCTAssertEqual(detail.totalDuration, 0)
+    }
+
+    func testDecodeDetailNamesTheField() {
+        struct Probe: Decodable { let narrators: [String] }
+        do {
+            _ = try JSONDecoder().decode(Probe.self, from: Data("{\"narrators\":[{\"id\":\"x\"}]}".utf8))
+            XCTFail("应抛错")
+        } catch {
+            XCTAssertTrue(ABSClient.decodeDetail(error).contains("narrators"))
+        }
+    }
+
     // MARK: - 认证恢复顺序
 
     func testAuthRecoveryOrder() {

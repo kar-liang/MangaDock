@@ -121,7 +121,7 @@ final class ABSAccountStore: ObservableObject {
     /// 添加账号：先真登录一次，通了才存。登录失败抛错给 UI 显示。
     func addAccount(name: String, baseURLString: String,
                     username: String, password: String) async throws -> Account {
-        guard let base = URL(string: baseURLString) else { throw ABSClient.ABSError.badResponse }
+        guard let base = URL(string: baseURLString) else { throw ABSClient.ABSError.badResponse("") }
         let client = ABSClient(base: base)
         _ = try await client.login(username: username, password: password)
 
@@ -140,7 +140,7 @@ final class ABSAccountStore: ObservableObject {
     /// 编辑账号：重新登录验证新凭据，通了才覆盖。
     func updateAccount(_ account: Account, password: String?) async throws {
         let effectivePassword = password ?? self.password(for: account.id) ?? ""
-        guard let base = account.baseURL else { throw ABSClient.ABSError.badResponse }
+        guard let base = account.baseURL else { throw ABSClient.ABSError.badResponse("") }
         let client = ABSClient(base: base)
         _ = try await client.login(username: account.username, password: effectivePassword)
 

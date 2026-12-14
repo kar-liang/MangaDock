@@ -50,6 +50,21 @@ struct ABSBookListItem: Decodable, Identifiable, Hashable {
         let seriesName: String?
         let publishedYear: String?
         let description: String?
+
+        enum CodingKeys: String, CodingKey {
+            case title, subtitle, authorName, narratorName, seriesName, publishedYear, description
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            title = try c.decodeIfPresent(String.self, forKey: .title) ?? "未命名"
+            subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
+            authorName = try c.decodeIfPresent(String.self, forKey: .authorName)
+            narratorName = try c.decodeIfPresent(String.self, forKey: .narratorName)
+            seriesName = try c.decodeIfPresent(String.self, forKey: .seriesName)
+            publishedYear = try c.decodeFlexibleString(forKey: .publishedYear)
+            description = try c.decodeIfPresent(String.self, forKey: .description)
+        }
     }
 
     var title: String { media.metadata.title }
@@ -100,7 +115,10 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
         let subtitle: String?
         let description: String?
         let authors: [Named]
-        let narrators: [Named]
+        /// ABS 的演播者是**字符串数组**（和作者的 {id,name} 对象数组不同）。
+        /// 探针书的 narrators 全是空数组，空数组两种形状都能解，
+        /// 这个坑是 Yuan 真机点开有演播者的书才爆出来的（3.8 修）。
+        let narrators: [String]
         let series: [SeriesRef]
         let genres: [String]
         let publisher: String?
@@ -114,15 +132,22 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            title = try c.decode(String.self, forKey: .title)
+            title = try c.decodeIfPresent(String.self, forKey: .title) ?? "未命名"
             subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
             description = try c.decodeIfPresent(String.self, forKey: .description)
             authors = try c.decodeIfPresent([Named].self, forKey: .authors) ?? []
-            narrators = try c.decodeIfPresent([Named].self, forKey: .narrators) ?? []
+            // 主形状是字符串数组；个别版本/插件也可能给对象数组，两种都收
+            if let names = try? c.decodeIfPresent([String].self, forKey: .narrators) {
+                narrators = names ?? []
+            } else if let named = try? c.decodeIfPresent([Named].self, forKey: .narrators) {
+                narrators = (named ?? []).map(\.name)
+            } else {
+                narrators = []
+            }
             series = try c.decodeIfPresent([SeriesRef].self, forKey: .series) ?? []
             genres = try c.decodeIfPresent([String].self, forKey: .genres) ?? []
             publisher = try c.decodeIfPresent(String.self, forKey: .publisher)
-            publishedYear = try c.decodeIfPresent(String.self, forKey: .publishedYear)
+            publishedYear = try c.decodeFlexibleString(forKey: .publishedYear)
             language = try c.decodeIfPresent(String.self, forKey: .language)
         }
     }
@@ -130,12 +155,29 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
     struct Named: Decodable, Hashable {
         let id: String
         let name: String
+
+        enum CodingKeys: String, CodingKey { case id, name }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+            id = try c.decodeIfPresent(String.self, forKey: .id) ?? name
+        }
     }
 
     struct SeriesRef: Decodable, Hashable {
         let id: String
         let name: String
         let sequence: String?
+
+        enum CodingKeys: String, CodingKey { case id, name, sequence }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+            id = try c.decodeIfPresent(String.self, forKey: .id) ?? name
+            sequence = try c.decodeFlexibleString(forKey: .sequence)
+        }
     }
 
     struct AudioFile: Decodable, Hashable {
@@ -144,11 +186,22 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
         let duration: Double?
         let mimeType: String?
         let codec: String?
+
+        enum CodingKeys: String, CodingKey { case index, ino, duration, mimeType, codec }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            index = try c.decodeIfPresent(Int.self, forKey: .index) ?? 0
+            ino = try c.decodeIfPresent(String.self, forKey: .ino) ?? ""
+            duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+            mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
+            codec = try c.decodeIfPresent(String.self, forKey: .codec)
+        }
     }
 
     var title: String { media.metadata.title }
     var authorText: String { media.metadata.authors.map(\.name).joined(separator: "、") }
-    var narratorText: String { media.metadata.narrators.map(\.name).joined(separator: "、") }
+    var narratorText: String { media.metadata.narrators.joined(separator: "、") }
     var hasCover: Bool { media.coverPath != nil }
     var totalDuration: Double { media.duration ?? 0 }
 }
@@ -162,6 +215,35 @@ struct ABSChapter: Decodable, Hashable, Identifiable {
     let title: String
 
     var duration: Double { max(0, end - start) }
+
+    enum CodingKeys: String, CodingKey { case id, start, end, title }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        start = try c.decodeIfPresent(Double.self, forKey: .start) ?? 0
+        end = try c.decodeIfPresent(Double.self, forKey: .end) ?? start
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+    }
+
+    init(id: Int, start: Double, end: Double, title: String) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.title = title
+    }
+}
+
+/// ABS 有些字段在不同版本/来源下时而是字符串、时而是数字
+/// （publishedYear、series.sequence），统一按字符串收。
+extension KeyedDecodingContainer {
+    func decodeFlexibleString(forKey key: Key) throws -> String? {
+        if let s = try? decodeIfPresent(String.self, forKey: key) { return s }
+        if let n = try? decodeIfPresent(Double.self, forKey: key) {
+            return n == n.rounded() ? String(Int(n)) : String(n)
+        }
+        return nil
+    }
 }
 
 // MARK: - 搜索
