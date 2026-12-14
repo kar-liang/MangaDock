@@ -1,0 +1,248 @@
+import Foundation
+
+/// Audiobookshelf 的数据模型。字段形状全部按 2026-12-11 在 2.37.1 上的
+/// 本地探针实测写（报告在 XMGO 工程的 ABS-PROBE-2.37.1.md）。
+///
+/// 最容易踩的一点：**列表和详情的 metadata 不是一个形状**——列表里
+/// 作者是扁平字符串 `authorName`，详情里是数组 `authors[]`。所以列表项
+/// 和详情是两套模型，不能共用。
+
+// MARK: - 书库
+
+struct ABSLibrary: Decodable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let mediaType: String
+    let displayOrder: Int?
+
+    var isBookLibrary: Bool { mediaType == "book" }
+}
+
+struct ABSLibrariesResponse: Decodable {
+    let libraries: [ABSLibrary]
+}
+
+// MARK: - 书（列表形状）
+
+struct ABSBookListItem: Decodable, Identifiable, Hashable {
+    let id: String
+    let libraryId: String
+    let media: Media
+    let addedAt: Int64?
+    let updatedAt: Int64?
+    /// 只有 items-in-progress 返回带这个（毫秒时间戳）
+    let progressLastUpdate: Int64?
+
+    struct Media: Decodable, Hashable {
+        let metadata: Metadata
+        let coverPath: String?
+        let duration: Double?
+        let numChapters: Int?
+        let numAudioFiles: Int?
+        let size: Int64?
+    }
+
+    struct Metadata: Decodable, Hashable {
+        let title: String
+        let subtitle: String?
+        let authorName: String?
+        let narratorName: String?
+        let seriesName: String?
+        let publishedYear: String?
+        let description: String?
+    }
+
+    var title: String { media.metadata.title }
+    var authorName: String { (media.metadata.authorName ?? "").trimmingCharacters(in: .whitespaces) }
+    var narratorName: String { (media.metadata.narratorName ?? "").trimmingCharacters(in: .whitespaces) }
+    var hasCover: Bool { media.coverPath != nil }
+}
+
+struct ABSItemsResponse: Decodable {
+    let results: [ABSBookListItem]
+    let total: Int
+}
+
+struct ABSItemsInProgressResponse: Decodable {
+    let libraryItems: [ABSBookListItem]
+}
+
+// MARK: - 书（详情形状）
+
+struct ABSBookDetail: Decodable, Identifiable, Hashable {
+    let id: String
+    let libraryId: String
+    let media: Media
+
+    struct Media: Decodable, Hashable {
+        let metadata: Metadata
+        let coverPath: String?
+        let duration: Double?
+        let chapters: [ABSChapter]
+        let audioFiles: [AudioFile]
+
+        enum CodingKeys: String, CodingKey {
+            case metadata, coverPath, duration, chapters, audioFiles
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            metadata = try c.decode(Metadata.self, forKey: .metadata)
+            coverPath = try c.decodeIfPresent(String.self, forKey: .coverPath)
+            duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+            chapters = try c.decodeIfPresent([ABSChapter].self, forKey: .chapters) ?? []
+            audioFiles = try c.decodeIfPresent([AudioFile].self, forKey: .audioFiles) ?? []
+        }
+    }
+
+    struct Metadata: Decodable, Hashable {
+        let title: String
+        let subtitle: String?
+        let description: String?
+        let authors: [Named]
+        let narrators: [Named]
+        let series: [SeriesRef]
+        let genres: [String]
+        let publisher: String?
+        let publishedYear: String?
+        let language: String?
+
+        enum CodingKeys: String, CodingKey {
+            case title, subtitle, description, authors, narrators, series
+            case genres, publisher, publishedYear, language
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            title = try c.decode(String.self, forKey: .title)
+            subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
+            description = try c.decodeIfPresent(String.self, forKey: .description)
+            authors = try c.decodeIfPresent([Named].self, forKey: .authors) ?? []
+            narrators = try c.decodeIfPresent([Named].self, forKey: .narrators) ?? []
+            series = try c.decodeIfPresent([SeriesRef].self, forKey: .series) ?? []
+            genres = try c.decodeIfPresent([String].self, forKey: .genres) ?? []
+            publisher = try c.decodeIfPresent(String.self, forKey: .publisher)
+            publishedYear = try c.decodeIfPresent(String.self, forKey: .publishedYear)
+            language = try c.decodeIfPresent(String.self, forKey: .language)
+        }
+    }
+
+    struct Named: Decodable, Hashable {
+        let id: String
+        let name: String
+    }
+
+    struct SeriesRef: Decodable, Hashable {
+        let id: String
+        let name: String
+        let sequence: String?
+    }
+
+    struct AudioFile: Decodable, Hashable {
+        let index: Int
+        let ino: String
+        let duration: Double?
+        let mimeType: String?
+        let codec: String?
+    }
+
+    var title: String { media.metadata.title }
+    var authorText: String { media.metadata.authors.map(\.name).joined(separator: "、") }
+    var narratorText: String { media.metadata.narrators.map(\.name).joined(separator: "、") }
+    var hasCover: Bool { media.coverPath != nil }
+    var totalDuration: Double { media.duration ?? 0 }
+}
+
+/// 章节：start/end 是整本时间轴上的秒。id 是从 0 起的序号，不是稳定主键，
+/// 不要拿它当身份用（队列身份靠下标 + 书 id）。
+struct ABSChapter: Decodable, Hashable, Identifiable {
+    let id: Int
+    let start: Double
+    let end: Double
+    let title: String
+
+    var duration: Double { max(0, end - start) }
+}
+
+// MARK: - 搜索
+
+struct ABSSearchResponse: Decodable {
+    struct BookHit: Decodable {
+        let libraryItem: ABSBookDetail
+    }
+    let book: [BookHit]
+}
+
+// MARK: - 播放会话
+
+struct ABSPlaySession: Decodable {
+    let id: String
+    let libraryItemId: String
+    /// 0 = 直链，2 = 转码（HLS）
+    let playMethod: Int
+    let duration: Double
+    let currentTime: Double
+    let startTime: Double
+    let audioTracks: [AudioTrack]
+    let chapters: [ABSChapter]
+
+    struct AudioTrack: Decodable, Hashable {
+        let index: Int
+        let startOffset: Double
+        let duration: Double
+        let title: String?
+        let contentUrl: String
+        let mimeType: String?
+    }
+
+    var isTranscoded: Bool { playMethod == 2 }
+}
+
+// MARK: - 进度
+
+struct ABSProgress: Decodable, Hashable {
+    let libraryItemId: String
+    let duration: Double
+    let progress: Double
+    let currentTime: Double
+    let isFinished: Bool
+    let lastUpdate: Int64?
+}
+
+// MARK: - 用户 / 登录
+
+struct ABSUser: Decodable {
+    let id: String
+    let username: String
+    /// 旧版长期 token，播流/封面 URL 拼 ?token= 靠它
+    let token: String?
+    let accessToken: String?
+    let refreshToken: String?
+    let mediaProgress: [ABSProgress]?
+}
+
+struct ABSLoginResponse: Decodable {
+    let user: ABSUser
+}
+
+struct ABSRefreshResponse: Decodable {
+    let user: ABSUser
+}
+
+struct ABSStatusResponse: Decodable {
+    let app: String
+    let serverVersion: String
+    let isInit: Bool
+}
+
+// MARK: - 断点口径
+
+enum ABSResume {
+    /// 开播位置：探针里出现过一次 play 返回 currentTime=0 但服务端明明
+    /// 存了 45 秒进度的异常，所以取 play 与服务端进度的较大者；
+    /// 已听完的书服务端进度是满格，但语义是「从头听」，必须回 0。
+    static func startTime(playCurrentTime: Double, serverProgress: ABSProgress?) -> Double {
+        if let serverProgress, serverProgress.isFinished { return 0 }
+        return max(0, max(playCurrentTime, serverProgress?.currentTime ?? 0))
+    }
+}

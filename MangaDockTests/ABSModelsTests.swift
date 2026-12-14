@@ -1,0 +1,125 @@
+import XCTest
+@testable import MangaDock
+
+/// ABS 模型解码（3.7）：列表与详情的 metadata 形状不同是探针实测的坑，
+/// 两种形状、章节缺失、无演播者都用真实响应形状的 fixture 钉死。
+final class ABSModelsTests: XCTestCase {
+
+    private let listItemJSON = """
+    {"id":"item-1","libraryId":"lib-1","addedAt":1796954499233,"updatedAt":1796954499233,
+     "media":{"id":"m1","metadata":{"title":"测试书B","subtitle":null,"authorName":"某作者",
+     "authorNameLF":"","narratorName":"","seriesName":"某系列","genres":[],
+     "publishedYear":null,"description":null},
+     "coverPath":null,"tags":[],"numTracks":1,"numAudioFiles":1,"numChapters":3,
+     "duration":90,"size":796470}}
+    """
+
+    private let detailJSON = """
+    {"id":"item-1","libraryId":"lib-1",
+     "media":{"id":"m1","metadata":{"title":"测试书A","subtitle":null,
+     "authors":[{"id":"a1","name":"测试作者"}],"narrators":[],"series":[],
+     "genres":["有声书"],"publishedYear":"2024","description":"简介","publisher":null,"language":null},
+     "coverPath":"/data/cover.jpg","duration":90.12,
+     "chapters":[{"id":0,"start":0,"end":30.04,"title":"第1章"},
+                 {"id":1,"start":30.04,"end":60.08,"title":"第2章"}],
+     "audioFiles":[{"index":1,"ino":"201271","duration":30.04,"mimeType":"audio/mpeg","codec":"mp3"}]}}
+    """
+
+    func testListItemDecodesFlatMetadata() throws {
+        let item = try JSONDecoder().decode(ABSBookListItem.self, from: Data(listItemJSON.utf8))
+        XCTAssertEqual(item.title, "测试书B")
+        XCTAssertEqual(item.authorName, "某作者")
+        XCTAssertEqual(item.narratorName, "")
+        XCTAssertEqual(item.media.numChapters, 3)
+        XCTAssertEqual(item.media.duration, 90)
+        XCTAssertFalse(item.hasCover)
+        XCTAssertNil(item.progressLastUpdate)
+    }
+
+    func testDetailDecodesArrayMetadata() throws {
+        let detail = try JSONDecoder().decode(ABSBookDetail.self, from: Data(detailJSON.utf8))
+        XCTAssertEqual(detail.title, "测试书A")
+        XCTAssertEqual(detail.authorText, "测试作者")
+        // narrators 为空数组是常态（ID3 artist 进 authors），不能崩
+        XCTAssertEqual(detail.narratorText, "")
+        XCTAssertEqual(detail.media.chapters.count, 2)
+        XCTAssertEqual(detail.media.chapters[1].start, 30.04, accuracy: 0.001)
+        XCTAssertEqual(detail.media.audioFiles.first?.ino, "201271")
+        XCTAssertTrue(detail.hasCover)
+    }
+
+    func testDetailMissingChaptersDefaultsEmpty() throws {
+        let json = """
+        {"id":"i","libraryId":"l","media":{"metadata":{"title":"无章节书"},
+        "coverPath":null,"duration":45}}
+        """
+        let detail = try JSONDecoder().decode(ABSBookDetail.self, from: Data(json.utf8))
+        XCTAssertTrue(detail.media.chapters.isEmpty)
+        XCTAssertTrue(detail.media.audioFiles.isEmpty)
+        XCTAssertEqual(detail.totalDuration, 45)
+    }
+
+    func testPlaySessionDecodes() throws {
+        let json = """
+        {"id":"sess-1","libraryItemId":"item-1","playMethod":0,"duration":90.12,
+         "currentTime":45,"startTime":45,
+         "audioTracks":[{"index":1,"startOffset":0,"duration":30.04,"title":"第1章",
+         "contentUrl":"/api/items/item-1/file/201271","mimeType":"audio/mpeg"}],
+         "chapters":[{"id":0,"start":0,"end":30.04,"title":"第1章"}]}
+        """
+        let session = try JSONDecoder().decode(ABSPlaySession.self, from: Data(json.utf8))
+        XCTAssertEqual(session.currentTime, 45)
+        XCTAssertFalse(session.isTranscoded)
+        XCTAssertEqual(session.audioTracks.first?.contentUrl, "/api/items/item-1/file/201271")
+    }
+
+    func testTranscodedSessionFlag() throws {
+        let json = """
+        {"id":"s","libraryItemId":"i","playMethod":2,"duration":45,"currentTime":0,"startTime":0,
+         "audioTracks":[{"index":1,"startOffset":0,"duration":45,"title":null,
+         "contentUrl":"/hls/s/output.m3u8","mimeType":"application/vnd.apple.mpegurl"}],
+         "chapters":[]}
+        """
+        let session = try JSONDecoder().decode(ABSPlaySession.self, from: Data(json.utf8))
+        XCTAssertTrue(session.isTranscoded)
+    }
+
+    // MARK: - 断点口径
+
+    func testResumeTakesMax() {
+        let progress = ABSProgress(libraryItemId: "i", duration: 90, progress: 0.5,
+                                   currentTime: 45, isFinished: false, lastUpdate: nil)
+        XCTAssertEqual(ABSResume.startTime(playCurrentTime: 45, serverProgress: progress), 45)
+        // 探针异常：play 返回 0 但服务端存了 45
+        XCTAssertEqual(ABSResume.startTime(playCurrentTime: 0, serverProgress: progress), 45)
+        XCTAssertEqual(ABSResume.startTime(playCurrentTime: 30, serverProgress: progress), 45)
+        XCTAssertEqual(ABSResume.startTime(playCurrentTime: 0, serverProgress: nil), 0)
+    }
+
+    func testResumeFinishedRestarts() {
+        let finished = ABSProgress(libraryItemId: "i", duration: 90, progress: 1,
+                                   currentTime: 90, isFinished: true, lastUpdate: nil)
+        XCTAssertEqual(ABSResume.startTime(playCurrentTime: 0, serverProgress: finished), 0)
+        XCTAssertEqual(ABSResume.startTime(playCurrentTime: 90, serverProgress: finished), 0)
+    }
+
+    // MARK: - 认证恢复顺序
+
+    func testAuthRecoveryOrder() {
+        XCTAssertEqual(ABSClient.recovery(afterUnauthorizedCount: 1), .refresh)
+        XCTAssertEqual(ABSClient.recovery(afterUnauthorizedCount: 2), .relogin)
+        XCTAssertEqual(ABSClient.recovery(afterUnauthorizedCount: 3), .giveUp)
+        XCTAssertEqual(ABSClient.recovery(afterUnauthorizedCount: 9), .giveUp)
+    }
+
+    // MARK: - URL 拼装
+
+    func testStreamURLAppendsToken() {
+        let client = ABSClient(base: URL(string: "https://abs.example.com/")!)
+        client.legacyToken = "tok123"
+        XCTAssertEqual(client.streamURL(contentUrl: "/api/items/i/file/1")?.absoluteString,
+                       "https://abs.example.com/api/items/i/file/1?token=tok123")
+        XCTAssertEqual(client.coverURL(itemId: "i")?.absoluteString,
+                       "https://abs.example.com/api/items/i/cover?token=tok123")
+    }
+}
