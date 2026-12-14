@@ -37,10 +37,17 @@ struct RootView: View {
         }
     }
 
+    @ObservedObject private var absAccounts = ABSAccountStore.shared
+
+    /// 漫画或听书任一配好就进主界面（只用 ABS 的用户不该卡在首次引导）。
+    private var isConfigured: Bool {
+        store.isConfigured || absAccounts.isConfigured
+    }
+
     var body: some View {
         Group {
-            if store.isConfigured {
-                if probed {
+            if isConfigured {
+                if probed || !store.isConfigured {
                     RootTabView()
                 } else {
                     LaunchSplashView()
@@ -49,6 +56,8 @@ struct RootView: View {
                 FirstRunView()
             }
         }
+        .environment(ListenPlayerEngine.shared)
+        .environment(ListenPlayerEngine.shared.settings)
         // 封面加载中：加载圈 overlay 挂在书架上，封面加载完才消失。
         // 否则探测+同步结束加载圈就没了，封面还是灰块，中间无反馈。
         .overlay {

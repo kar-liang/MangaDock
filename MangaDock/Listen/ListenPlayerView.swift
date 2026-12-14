@@ -1,0 +1,1112 @@
+import AVFoundation
+import AVKit
+import MediaPlayer
+import SwiftUI
+
+/// 听书播放页 + 迷你条：XMGO PlayerView 原样移植（Yuan 2026-12-14 定
+/// UI 用 XMGO 的），只换数据源——队列变章节表、音质徽标变章节徽标、
+/// 评论位换定时关闭、传输区加 ±15 秒（有声书刚需，XMGO 曾按用户
+/// 决定去掉，听书场景加回来）。布局数值、封面呼吸、队列形变、
+/// 音量条真机修复全部保留 XMGO 的实现。
+
+func formatListenTime(_ seconds: TimeInterval) -> String {
+    guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+    let total = Int(seconds.rounded())
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    let secs = total % 60
+    if hours > 0 {
+        return String(format: "%d:%02d:%02d", hours, minutes, secs)
+    }
+    return String(format: "%d:%02d", minutes, secs)
+}
+
+// MARK: - 迷你条
+
+struct ListenMiniPlayerView: View {
+    @Environment(ListenPlayerEngine.self) private var engine
+    var onOpen: () -> Void
+    let artworkTransitionID: String
+    let artworkTransitionNamespace: Namespace.ID
+
+    var body: some View {
+        if engine.hasBook {
+            HStack(spacing: 12) {
+                ListenCoverImage(accountId: engine.currentAccountId ?? "",
+                                 bookId: engine.bookId ?? "",
+                                 url: engine.coverURL, cornerRadius: 7)
+                    .frame(width: 40, height: 40)
+                    .matchedTransitionSource(
+                        id: artworkTransitionID,
+                        in: artworkTransitionNamespace)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(engine.currentChapter?.title ?? engine.bookTitle)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                    Text(engine.bookTitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if let message = engine.errorMessage {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel(message)
+                }
+                Button {
+                    engine.togglePlayPause()
+                } label: {
+                    ListenPlayPauseLabel(isPlaying: engine.isPlaying, glyphSize: 20)
+                }
+                .buttonStyle(.plain)
+                Button {
+                    engine.nextChapter()
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.body)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+            .onTapGesture { onOpen() }
+        }
+    }
+}
+
+/// 播放/暂停图标：XMGO 真机结论用 symbol replace，不用自绘形变。
+struct ListenPlayPauseLabel: View {
+    var isPlaying: Bool
+    var glyphSize: CGFloat
+
+    var body: some View {
+        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+            .font(.system(size: glyphSize))
+            .contentTransition(.symbolEffect(
+                .replace.downUp.wholeSymbol,
+                options: .speed(1.6)))
+            .animation(.snappy(duration: 0.2, extraBounce: 0),
+                       value: isPlaying)
+            .frame(width: glyphSize, height: glyphSize)
+    }
+}
+
+// MARK: - 氛围背景
+
+@MainActor
+@Observable
+final class ListenCoverColorExtractor {
+    private(set) var color: Color = ListenCoverColorExtractor.fallback
+
+    @ObservationIgnored private var currentKey: String?
+    @ObservationIgnored private static var cache: [String: Color] = [:]
+
+    static let fallback = Color(red: 0.15, green: 0.15, blue: 0.17)
+
+    func update(accountId: String, bookId: String?, url: URL?) {
+        guard let bookId, url != nil else {
+            currentKey = nil
+            color = Self.fallback
+            return
+        }
+        if bookId == currentKey { return }
+        currentKey = bookId
+        if let cached = Self.cache[bookId] {
+            color = cached
+            return
+        }
+        Task { [weak self] in
+            guard let image = await ListenCoverCache.shared.image(
+                accountId: accountId, bookId: bookId, url: url),
+                  let extracted = Self.extract(from: image) else { return }
+            guard let self, self.currentKey == bookId else { return }
+            Self.cache[bookId] = extracted
+            self.color = extracted
+        }
+    }
+
+    private static func extract(from image: UIImage) -> Color? {
+        guard let cgImage = image.cgImage else { return nil }
+        var pixel: [UInt8] = [0, 0, 0, 255]
+        let drawn = pixel.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: 1, height: 1,
+                bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            context.interpolationQuality = .high
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard drawn else { return nil }
+        return Color(red: Double(pixel[0]) / 255 * 0.8,
+                     green: Double(pixel[1]) / 255 * 0.8,
+                     blue: Double(pixel[2]) / 255 * 0.8)
+    }
+}
+
+private struct ListenAmbientBackground: View {
+    let color: Color
+    let seed: String
+
+    var body: some View {
+        ZStack {
+            Color.black
+            LinearGradient(
+                colors: [color, color.opacity(0.5), Color.black.opacity(0.94)],
+                startPoint: .top, endPoint: .bottom)
+                .id(seed)
+                .transition(.opacity)
+        }
+        .animation(.easeInOut(duration: 0.8), value: seed)
+        .ignoresSafeArea()
+    }
+}
+
+// MARK: - 系统音量（XMGO 自定义滑杆原样带，含弹回修复）
+
+private enum ListenVolumeSliderArtwork {
+    static let thumb: UIImage = {
+        let size = CGSize(width: 44, height: 26)
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            UIColor.white.setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size),
+                         cornerRadius: size.height / 2).fill()
+        }
+    }()
+
+    static let minimumTrack: UIImage = trackImage(color: .white)
+    static let maximumTrack: UIImage =
+        trackImage(color: UIColor.white.withAlphaComponent(0.3))
+
+    private static func trackImage(color: UIColor) -> UIImage {
+        let size = CGSize(width: 12, height: 5)
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            color.setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size),
+                         cornerRadius: size.height / 2).fill()
+        }
+        return image.resizableImage(
+            withCapInsets: UIEdgeInsets(top: 0, left: 3, bottom: 0, right: 3),
+            resizingMode: .stretch)
+    }
+}
+
+private final class ListenSystemVolumeSliderView: UIView {
+    private let slider = UISlider()
+    private let routeView = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+    private var volumeObservation: NSKeyValueObservation?
+    private var isDragging = false
+    weak var engine: ListenPlayerEngine?
+    private var lastWrittenVolume: Float?
+    private var settleUntil: Date?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+
+        routeView.alpha = 0.01
+        routeView.showsRouteButton = false
+        addSubview(routeView)
+
+        slider.minimumValue = 0
+        slider.maximumValue = 1
+        slider.setThumbImage(ListenVolumeSliderArtwork.thumb, for: .normal)
+        slider.setMinimumTrackImage(ListenVolumeSliderArtwork.minimumTrack, for: .normal)
+        slider.setMaximumTrackImage(ListenVolumeSliderArtwork.maximumTrack, for: .normal)
+        slider.addTarget(self, action: #selector(sliderValueChanged),
+                         for: .valueChanged)
+        slider.addTarget(self, action: #selector(sliderDragBegan),
+                         for: .touchDown)
+        slider.addTarget(self, action: #selector(sliderDragEnded),
+                         for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        addSubview(slider)
+
+        slider.value = AVAudioSession.sharedInstance().outputVolume
+        volumeObservation = AVAudioSession.sharedInstance().observe(
+            \.outputVolume, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.syncFromSystem() }
+            }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { volumeObservation?.invalidate() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        slider.frame = bounds
+        routeView.frame = bounds
+    }
+
+    private func syncFromSystem() {
+        guard !isDragging else { return }
+        let value = AVAudioSession.sharedInstance().outputVolume
+        if let last = lastWrittenVolume {
+            if abs(value - last) > 0.02 {
+                if let until = settleUntil, Date() < until { return }
+                lastWrittenVolume = nil
+                settleUntil = nil
+            } else {
+                lastWrittenVolume = nil
+                settleUntil = nil
+            }
+        }
+        if abs(slider.value - value) > 0.001 { slider.value = value }
+    }
+
+    @objc private func sliderValueChanged() {
+        engine?.activateSessionForVolume()
+        lastWrittenVolume = slider.value
+        setSystemVolume(slider.value)
+    }
+
+    @objc private func sliderDragBegan() {
+        engine?.activateSessionForVolume()
+        isDragging = true
+    }
+
+    @objc private func sliderDragEnded() {
+        isDragging = false
+        settleUntil = Date().addingTimeInterval(1.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.syncFromSystem()
+        }
+    }
+
+    private func setSystemVolume(_ value: Float) {
+        guard let systemSlider = routeView.subviews
+            .compactMap({ $0 as? UISlider }).first else { return }
+        systemSlider.value = value
+        systemSlider.sendActions(for: .valueChanged)
+    }
+}
+
+private struct ListenSystemVolumeSlider: UIViewRepresentable {
+    let engine: ListenPlayerEngine
+
+    func makeUIView(context: Context) -> ListenSystemVolumeSliderView {
+        let view = ListenSystemVolumeSliderView(frame: .zero)
+        view.engine = engine
+        return view
+    }
+
+    func updateUIView(_ uiView: ListenSystemVolumeSliderView, context: Context) {}
+}
+
+private struct ListenAirPlayRoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = .white
+        view.activeTintColor = .white
+        view.backgroundColor = .clear
+        view.prioritizesVideoDevices = false
+        return view
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+// MARK: - 全屏播放页
+
+struct ListenPlayerView: View {
+    @Environment(ListenPlayerEngine.self) private var engine
+    @Environment(ListenPlaybackSettingsStore.self) private var settingsStore
+    @Environment(\.dismiss) private var dismiss
+    let artworkTransitionID: String
+    let artworkTransitionNamespace: Namespace.ID
+
+    @State private var panel: Panel?
+    @State private var showChapters = false
+    @State private var bigFullFrame = CGRect.zero
+    @State private var thumbFrame = CGRect.zero
+    @State private var scrubbing = false
+    @State private var scrubPosition: Double = 0
+    @State private var extractor = ListenCoverColorExtractor()
+    @State private var coverScale: CGFloat = 0.74
+    @State private var bounceScale: CGFloat = 1
+
+    private enum Panel: String, Identifiable {
+        case speed, sleep
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        NavigationStack {
+            pageContent
+                .sheet(item: $panel) { panel in
+                    switch panel {
+                    case .speed: ListenSpeedPanel()
+                    case .sleep: ListenSleepPanel()
+                    }
+                }
+                .onAppear {
+                    extractor.update(accountId: engine.currentAccountId ?? "",
+                                     bookId: engine.bookId, url: engine.coverURL)
+                }
+                .onChange(of: engine.bookId) { _, _ in
+                    scrubbing = false
+                    extractor.update(accountId: engine.currentAccountId ?? "",
+                                     bookId: engine.bookId, url: engine.coverURL)
+                }
+                .onDisappear {
+                    engine.deactivateSessionIfPaused()
+                }
+        }
+    }
+
+    private var pageContent: some View {
+        ZStack {
+            ListenAmbientBackground(
+                color: extractor.color,
+                seed: engine.bookId ?? "none")
+            if engine.hasBook {
+                playerPage
+            } else {
+                emptyState
+            }
+        }
+    }
+
+    private enum Layout {
+        static let horizontalPadding: CGFloat = 32
+        static let grabberHeight: CGFloat = 34
+        static let topInset: CGFloat = 10
+        static let coreHeight: CGFloat = 279
+        static let bottomPadding: CGFloat = 3
+        static let progressHeight: CGFloat = 52
+        static let progressToTransport: CGFloat = 19
+        static let transportHeight: CGFloat = 82
+        static let transportToVolume: CGFloat = 31
+        static let volumeHeight: CGFloat = 42
+        static let volumeToBottom: CGFloat = 3
+        static let bottomRowHeight: CGFloat = 50
+    }
+
+    private static let coverZoneSpace = "listenCoverZone"
+    private static let queueMorphAnimation =
+        Animation.smooth(duration: 0.30)
+    private static let queueListEntrance =
+        Animation.timingCurve(0.42, 0, 0.58, 1, duration: 0.30)
+            .delay(0.10)
+    private static let queueListExit =
+        Animation.timingCurve(0.42, 0, 0.58, 1, duration: 0.30)
+
+    private static func frameChanged(_ old: CGRect, _ new: CGRect) -> Bool {
+        guard new.width.isFinite, new.height.isFinite,
+              new.minX.isFinite, new.minY.isFinite,
+              new.width > 0, new.height > 0 else { return false }
+        let tolerance: CGFloat = 0.5
+        return abs(old.minX - new.minX) > tolerance
+            || abs(old.minY - new.minY) > tolerance
+            || abs(old.width - new.width) > tolerance
+            || abs(old.height - new.height) > tolerance
+    }
+
+    private var playerPage: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let height = geometry.size.height
+            let contentWidth = width - Layout.horizontalPadding * 2
+            let zoneHeight = max(0, height - Layout.topInset
+                                 - Layout.grabberHeight
+                                 - Layout.coreHeight - Layout.bottomPadding)
+            let side = coverSide(contentWidth: contentWidth,
+                                 height: height, zoneHeight: zoneHeight)
+            VStack(spacing: 0) {
+                dragHandle
+                coverZone(height: zoneHeight, side: side, width: contentWidth)
+                controlBlock
+            }
+            .padding(.horizontal, Layout.horizontalPadding)
+            .padding(.top, Layout.topInset)
+            .frame(width: width, height: height, alignment: .top)
+        }
+    }
+
+    private func coverSide(contentWidth: CGFloat, height: CGFloat,
+                           zoneHeight: CGFloat) -> CGFloat {
+        let byWidth = contentWidth + 16
+        let byHeight = height - Layout.coreHeight - 92
+        let byZone = zoneHeight - 92
+        return max(120, min(byWidth, byHeight, byZone))
+    }
+
+    private var dragHandle: some View {
+        Capsule()
+            .fill(Color.white.opacity(0.35))
+            .frame(width: 60, height: 5)
+            .padding(.top, 8)
+            .frame(maxWidth: .infinity, minHeight: Layout.grabberHeight,
+                   alignment: .top)
+            .contentShape(Rectangle())
+            .onTapGesture { dismiss() }
+            .accessibilityLabel("收起播放器")
+            .accessibilityAction { dismiss() }
+    }
+
+    private func coverZone(height: CGFloat, side: CGFloat,
+                           width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            ZStack {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 8)
+                    Color.clear
+                        .frame(width: side, height: side)
+                        .onGeometryChange(for: CGRect.self, of: { proxy in
+                            proxy.frame(in: .named(Self.coverZoneSpace))
+                        }) { frame in
+                            if Self.frameChanged(bigFullFrame, frame) {
+                                bigFullFrame = frame
+                            }
+                        }
+                    Spacer(minLength: 22)
+                }
+                chapterList
+                    .opacity(showChapters ? 1 : 0)
+                    .animation(showChapters ? Self.queueListEntrance
+                                            : Self.queueListExit,
+                               value: showChapters)
+                    .allowsHitTesting(showChapters)
+                    .accessibilityHidden(!showChapters)
+                flyingCover(zoneWidth: width, zoneHeight: height, side: side)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .coordinateSpace(name: Self.coverZoneSpace)
+            titleRow
+        }
+        .frame(height: height)
+    }
+
+    private var controlBlock: some View {
+        VStack(spacing: 0) {
+            ListenProgressSectionView(scrubbing: $scrubbing,
+                                      scrubPosition: $scrubPosition)
+                .frame(height: Layout.progressHeight)
+            Color.clear.frame(height: Layout.progressToTransport)
+            transportSection
+                .frame(height: Layout.transportHeight)
+            Color.clear.frame(height: Layout.transportToVolume)
+            volumeRow
+                .frame(height: Layout.volumeHeight)
+            Color.clear.frame(height: Layout.volumeToBottom)
+            bottomBar
+                .frame(height: Layout.bottomRowHeight)
+        }
+        .padding(.bottom, Layout.bottomPadding)
+        .overlay(alignment: .top) {
+            if engine.errorMessage != nil || engine.statusMessage != nil {
+                statusArea
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.45), in: Capsule())
+                    .offset(y: -42)
+            }
+        }
+    }
+
+    private func coverArtwork(side: CGFloat) -> some View {
+        ListenCoverImage(accountId: engine.currentAccountId ?? "",
+                         bookId: engine.bookId ?? "",
+                         url: engine.coverURL, cornerRadius: 12)
+            .frame(width: side, height: side)
+    }
+
+    private func flyingCover(zoneWidth: CGFloat, zoneHeight: CGFloat,
+                             side: CGFloat) -> some View {
+        let frame = currentCoverFrame(zoneWidth: zoneWidth,
+                                      zoneHeight: zoneHeight, side: side)
+        return coverArtwork(side: frame.width)
+            .scaleEffect(showChapters ? 1 : bounceScale)
+            .shadow(color: .black.opacity(
+                        showChapters ? 0 : (engine.isPlaying ? 0.34 : 0.18)),
+                    radius: showChapters ? 0 : (engine.isPlaying ? 26 : 14),
+                    x: 0, y: showChapters ? 0 : (engine.isPlaying ? 15 : 8))
+            .position(x: frame.midX, y: frame.midY)
+            .animation(Self.queueMorphAnimation, value: showChapters)
+            .animation(.smooth(duration: 0.48), value: engine.isPlaying)
+            .allowsHitTesting(false)
+            .onAppear { coverScale = engine.isPlaying ? 1 : 0.74 }
+            .onChange(of: engine.isPlaying) { _, isPlaying in
+                coverScale = isPlaying ? 1 : 0.74
+            }
+            .task(id: shouldBounce) { await animateBounce() }
+    }
+
+    private func currentCoverFrame(zoneWidth: CGFloat, zoneHeight: CGFloat,
+                                   side: CGFloat) -> CGRect {
+        if showChapters {
+            return thumbFrame.width > 0 ? thumbFrame
+                : CGRect(x: 0, y: 12, width: 72, height: 72)
+        }
+        let full = bigFullFrame.width > 0
+            ? bigFullFrame
+            : CGRect(x: (zoneWidth - side) / 2, y: (zoneHeight - side) / 2,
+                     width: side, height: side)
+        let inset = full.width * (1 - coverScale) / 2
+        return full.insetBy(dx: inset, dy: inset)
+    }
+
+    private var shouldBounce: Bool {
+        !showChapters && engine.isPlaying
+    }
+
+    private func animateBounce() async {
+        bounceScale = 1
+        guard shouldBounce else { return }
+        await Task.yield()
+        withAnimation(.easeOut(duration: 0.17)) {
+            bounceScale = 1.055
+        }
+        do {
+            try await Task.sleep(for: .milliseconds(170))
+        } catch {
+            return
+        }
+        withAnimation(.spring(duration: 0.42, bounce: 0.24)) {
+            bounceScale = 1
+        }
+    }
+
+    // MARK: 标题行
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(engine.currentChapter?.title ?? engine.bookTitle)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+            Text(subtitle)
+                .font(.title3)
+                .foregroundStyle(.white.opacity(0.64))
+                .lineLimit(1)
+        }
+    }
+
+    private var subtitle: String {
+        [engine.author, engine.bookTitle]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private var overflowMenu: some View {
+        Menu {
+            Button {
+                panel = .speed
+            } label: {
+                Label("倍速 \(speedLabel)",
+                      systemImage: "gauge.with.dots.needle.33percent")
+            }
+            Button {
+                panel = .sleep
+            } label: {
+                Label(sleepMenuTitle, systemImage: "timer")
+            }
+            Button {
+                engine.skip(by: -30)
+            } label: {
+                Label("后退 30 秒", systemImage: "gobackward.30")
+            }
+            Button {
+                engine.skip(by: 30)
+            } label: {
+                Label("快进 30 秒", systemImage: "goforward.30")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .glassEffect(.regular.interactive(), in: Circle())
+        }
+    }
+
+    private var titleRow: some View {
+        HStack(alignment: .center, spacing: 14) {
+            titleBlock
+            Spacer(minLength: 8)
+            overflowMenu
+        }
+    }
+
+    private var sleepMenuTitle: String {
+        engine.sleepRequest == nil ? "定时关闭" : "定时关闭（进行中）"
+    }
+
+    private var speedLabel: String {
+        let speed = engine.effectiveSpeed
+        return speed == speed.rounded()
+            ? "\(Int(speed))×"
+            : String(format: "%g×", speed)
+    }
+
+    // MARK: 章节列表（原队列位）
+
+    private var chapterHeader: some View {
+        HStack(spacing: 12) {
+            Color.clear
+                .frame(width: 72, height: 72)
+                .onGeometryChange(for: CGRect.self, of: { proxy in
+                    proxy.frame(in: .named(Self.coverZoneSpace))
+                }) { frame in
+                    if Self.frameChanged(thumbFrame, frame) {
+                        thumbFrame = frame
+                    }
+                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(engine.bookTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
+                Text("共 \(engine.chapters.count) 章")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            Spacer()
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+
+    private var chapterList: some View {
+        VStack(spacing: 0) {
+            chapterHeader
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(engine.chapters) { chapter in
+                            chapterRow(chapter)
+                                .id(chapter.index)
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .onAppear {
+                    proxy.scrollTo(engine.chapterIndex, anchor: .center)
+                }
+                .onChange(of: engine.chapterIndex) { _, index in
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        proxy.scrollTo(index, anchor: .center)
+                    }
+                }
+                .onChange(of: showChapters) { _, isOpen in
+                    if isOpen {
+                        proxy.scrollTo(engine.chapterIndex, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
+    private func chapterRow(_ chapter: ListenChapter) -> some View {
+        let isCurrent = chapter.index == engine.chapterIndex
+        return Button {
+            engine.playChapter(chapter.index)
+        } label: {
+            HStack(spacing: 12) {
+                Text("\(chapter.index + 1)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.45))
+                    .frame(width: 28, alignment: .trailing)
+                Text(chapter.title)
+                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                    .foregroundStyle(isCurrent ? Color.accentColor : .white)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if isCurrent {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(Color.accentColor)
+                        .symbolEffect(.variableColor.iterative,
+                                      options: .repeating,
+                                      isActive: engine.isPlaying)
+                } else {
+                    Text(formatListenTime(chapter.duration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "headphones")
+                .font(.system(size: 44))
+                .foregroundStyle(.white.opacity(0.6))
+            Text("未在播放")
+                .font(.headline)
+                .foregroundStyle(.white)
+            Text("从「听书」选一本书开始听。")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.6))
+        }
+        .padding(.horizontal, 32)
+    }
+
+    // MARK: 传输区
+
+    private var transportSection: some View {
+        HStack(spacing: 0) {
+            Spacer()
+            Button {
+                engine.previousChapter()
+            } label: {
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 30))
+            }
+            Spacer()
+            Button {
+                engine.skip(by: -15)
+            } label: {
+                Image(systemName: "gobackward.15")
+                    .font(.system(size: 30))
+            }
+            Spacer()
+            Button {
+                engine.togglePlayPause()
+            } label: {
+                ListenPlayPauseLabel(isPlaying: engine.isPlaying, glyphSize: 58)
+            }
+            Spacer()
+            Button {
+                engine.skip(by: 15)
+            } label: {
+                Image(systemName: "goforward.15")
+                    .font(.system(size: 30))
+            }
+            Spacer()
+            Button {
+                engine.nextChapter()
+            } label: {
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 30))
+            }
+            Spacer()
+        }
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+    }
+
+    private var volumeRow: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "speaker.fill")
+                .font(.system(size: 14))
+                .frame(width: 22, height: 30)
+            ListenSystemVolumeSlider(engine: engine)
+                .frame(height: 30)
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 18))
+                .frame(width: 26, height: 30)
+        }
+        .foregroundStyle(.white.opacity(0.55))
+    }
+
+    @ViewBuilder
+    private var statusArea: some View {
+        if let error = engine.errorMessage {
+            HStack(spacing: 10) {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                Button("重试") { engine.retry() }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+        } else if let status = engine.statusMessage {
+            Text(status)
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.6))
+        }
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 0) {
+            bareIconButton(systemImage: engine.sleepRequest == nil ? "timer" : "timer.circle.fill",
+                           label: "定时关闭") {
+                panel = .sleep
+            }
+            Spacer()
+            ListenAirPlayRoutePicker()
+                .frame(width: 44, height: 44)
+            Spacer()
+            chaptersButton
+        }
+        .padding(.horizontal, 10)
+    }
+
+    private func bareIconButton(systemImage: String, label: String,
+                                action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private var chaptersButton: some View {
+        Button {
+            showChapters.toggle()
+        } label: {
+            if showChapters {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(.black)
+                    .frame(width: 44, height: 44)
+                    .background(Circle().fill(Color.white))
+            } else {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("章节")
+    }
+}
+
+// MARK: - 进度区（独立子视图，tick 只刷新这里）
+
+private struct ListenProgressSectionView: View {
+    @Environment(ListenPlayerEngine.self) private var engine
+    @Binding var scrubbing: Bool
+    @Binding var scrubPosition: Double
+
+    private var displayedPosition: Double {
+        scrubbing ? scrubPosition : engine.position
+    }
+
+    private var progressFraction: Double {
+        guard engine.duration > 0 else { return 0 }
+        return min(1, max(0, displayedPosition / engine.duration))
+    }
+
+    private var remainingTime: Double {
+        max(0, engine.duration - displayedPosition)
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.28))
+                        .frame(height: scrubbing ? 7 : 5)
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: geometry.size.width * progressFraction,
+                               height: scrubbing ? 7 : 5)
+                    // 章节刻度：整本进度条上的章节分界
+                    ForEach(engine.chapters.dropFirst()) { chapter in
+                        if engine.duration > 0 {
+                            Capsule()
+                                .fill(Color.black.opacity(0.35))
+                                .frame(width: 1.5, height: scrubbing ? 7 : 5)
+                                .offset(x: geometry.size.width * chapter.start / engine.duration)
+                        }
+                    }
+                    if scrubbing {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 13, height: 13)
+                            .offset(x: geometry.size.width * progressFraction - 6.5)
+                    }
+                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            scrubbing = true
+                            let ratio = min(1, max(0, value.location.x / geometry.size.width))
+                            scrubPosition = ratio * max(engine.duration, 1)
+                        }
+                        .onEnded { _ in
+                            engine.seek(toGlobal: scrubPosition)
+                            scrubbing = false
+                        })
+            }
+            .frame(height: 22)
+            HStack(alignment: .center) {
+                Text(formatListenTime(displayedPosition))
+                Spacer()
+                centerBadge
+                Spacer()
+                Text("-" + formatListenTime(remainingTime))
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.75))
+        }
+    }
+
+    /// 进度条中部徽标：当前章 + 转码标记（原 XMGO 的音质徽标位）。
+    @ViewBuilder
+    private var centerBadge: some View {
+        if !engine.chapters.isEmpty {
+            HStack(spacing: 4) {
+                Image(systemName: "list.number")
+                    .font(.caption2.weight(.semibold))
+                Text("第 \(engine.chapterIndex + 1)/\(engine.chapters.count) 章")
+                    .font(.caption2.weight(.medium))
+                if engine.isTranscoded {
+                    Text("转码")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
+            }
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .glassEffect(.regular, in: Capsule())
+        }
+    }
+}
+
+// MARK: - 倍速面板
+
+private struct ListenSpeedPanel: View {
+    @Environment(ListenPlayerEngine.self) private var engine
+    @Environment(\.dismiss) private var dismiss
+
+    private let presets: [Double] = [0.75, 1, 1.25, 1.5, 2]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        ForEach(presets, id: \.self) { preset in
+                            Button {
+                                engine.setSpeed(preset)
+                            } label: {
+                                Text(label(for: preset))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(abs(engine.effectiveSpeed - preset) < 0.001
+                                  ? .accentColor : .gray)
+                        }
+                    }
+                } header: {
+                    Text("常用倍速")
+                } footer: {
+                    if engine.bookId != nil {
+                        Text(engine.hasBookSpeed
+                             ? "倍速按书单独保存，只对本书生效。"
+                             : "本书还没有单独的倍速，正在用默认倍速；在这里改动后只对本书生效。")
+                    } else {
+                        Text("当前没有在播的书，改动的是默认倍速。")
+                    }
+                }
+                Section("自定义（0.5–3×）") {
+                    Slider(
+                        value: Binding(
+                            get: { engine.effectiveSpeed },
+                            set: { engine.setSpeed($0) }),
+                        in: ListenPlaybackSettings.speedRange, step: 0.05)
+                    Text("当前 \(label(for: engine.effectiveSpeed))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("播放倍速")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func label(for speed: Double) -> String {
+        speed == speed.rounded()
+            ? "\(Int(speed))×"
+            : String(format: "%g×", speed)
+    }
+}
+
+// MARK: - 定时关闭面板
+
+private struct ListenSleepPanel: View {
+    @Environment(ListenPlayerEngine.self) private var engine
+    @Environment(ListenPlaybackSettingsStore.self) private var settingsStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var waitForEnd = false
+
+    private let minuteOptions = [15, 30, 45, 60]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let request = engine.sleepRequest {
+                    Section {
+                        Label(currentDescription(request), systemImage: "timer")
+                        Button("取消定时", role: .destructive) {
+                            engine.cancelSleep()
+                            dismiss()
+                        }
+                    }
+                }
+                Section("倒计时") {
+                    Toggle("到期后听完本章再停", isOn: $waitForEnd)
+                    ForEach(minuteOptions, id: \.self) { minutes in
+                        Button("\(minutes) 分钟") {
+                            engine.setSleep(ListenSleepRequest(
+                                mode: .afterDuration, minutes: minutes,
+                                waitForEnd: waitForEnd))
+                            dismiss()
+                        }
+                    }
+                }
+                Section {
+                    Button("听完本章") {
+                        engine.setSleep(ListenSleepRequest(mode: .endOfChapter))
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle("定时关闭")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                waitForEnd = engine.sleepRequest?.waitForEnd
+                    ?? settingsStore.sleepPreset.waitForEnd
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func currentDescription(_ request: ListenSleepRequest) -> String {
+        switch request.mode {
+        case .endOfChapter:
+            return "本章听完后暂停"
+        case .afterDuration:
+            if engine.sleepWaitingForEnd {
+                return "定时已到，本章听完后暂停"
+            }
+            if let remaining = engine.sleepRemaining {
+                return "还剩 \(formatListenTime(remaining)) 后暂停"
+            }
+            return "倒计时 \(request.minutes) 分钟"
+        }
+    }
+}

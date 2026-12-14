@@ -62,6 +62,7 @@ final class ListenPlayerEngine {
     var currentChapter: ListenChapter? {
         chapters.indices.contains(chapterIndex) ? chapters[chapterIndex] : nil
     }
+    var currentAccountId: String? { accountId }
     var hasBook: Bool { bookId != nil }
     var chapterPosition: TimeInterval {
         guard let chapter = currentChapter else { return 0 }

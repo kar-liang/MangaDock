@@ -54,6 +54,8 @@ targets:
         # 这里写变量引用 —— 3.6 曾因这里写死 3.5/141 导致包内版本没跟上。
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        # 听书后台播放（3.7）：没有 audio 声明，锁屏/切后台音频会被系统掐掉
+        UIBackgroundModes: [audio]
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

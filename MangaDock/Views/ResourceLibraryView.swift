@@ -8,6 +8,8 @@ import SwiftUI
 struct ResourceLibraryView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var statusStore = ServerStatusStore.shared
+    @ObservedObject private var absAccounts = ABSAccountStore.shared
+    @ObservedObject private var absStatusStore = ABSStatusStore.shared
 
     @State private var query = ""
     @State private var path: [NavTarget] = []
@@ -18,16 +20,21 @@ struct ResourceLibraryView: View {
     @State private var pendingOpenID: String?
     /// 等待确认删除的账号
     @State private var pendingDelete: AppStore.AccountRef?
+    @State private var pendingDeleteABS: ABSAccountStore.Account?
     @State private var toast: String?
 
     private enum SheetTarget: Identifiable {
         case add(ServerKind)
         case edit(AppStore.AccountRef)
+        case addABS
+        case editABS(ABSAccountStore.Account)
 
         var id: String {
             switch self {
             case .add(let kind): return "add-\(kind.rawValue)"
             case .edit(let account): return "edit-\(account.id)"
+            case .addABS: return "add-abs"
+            case .editABS(let account): return "edit-abs-\(account.id)"
             }
         }
     }
@@ -54,8 +61,14 @@ struct ResourceLibraryView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if all.isEmpty {
+                    if all.isEmpty && absAccounts.accounts.isEmpty {
                         emptyState
+                    } else if all.isEmpty {
+                        Text("还没有漫画服务器，点右上角 ＋ 添加 WebDAV 或 Komga。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 24)
                     } else if filtered.isEmpty {
                         Text("没有匹配的资源")
                             .font(.footnote)
@@ -94,6 +107,9 @@ struct ResourceLibraryView: View {
                         }
                     }
 
+                    absSection
+                        .padding(.top, 8)
+
                     localCard
                         .padding(.top, 4)
                 }
@@ -112,6 +128,11 @@ struct ResourceLibraryView: View {
                                 Label(kind.title, systemImage: kind.icon)
                             }
                         }
+                        Button {
+                            sheet = .addABS
+                        } label: {
+                            Label("Audiobookshelf（听书）", systemImage: "headphones")
+                        }
                     } label: {
                         Image(systemName: "plus")
                     }
@@ -120,6 +141,7 @@ struct ResourceLibraryView: View {
             }
             .refreshable {
                 await statusStore.probe(accounts: all, store: store, force: true)
+                await absStatusStore.probe(accounts: absAccounts.accounts, force: true)
             }
             .libraryNavigation()
             .overlay(alignment: .top) { toastView }
@@ -132,6 +154,15 @@ struct ResourceLibraryView: View {
                 case .edit(let account):
                     AddServerView(kind: account.kind, editing: account) { id in
                         statusStore.resetAfterEdit(id)
+                    }
+                case .addABS:
+                    ABSAccountFormView { id in
+                        absAccounts.setActive(id)
+                        showToast("听书服务器已添加，去「听书」页听")
+                    }
+                case .editABS(let account):
+                    ABSAccountFormView(editing: account) { _ in
+                        Task { await absStatusStore.probe(accounts: absAccounts.accounts, force: true) }
                     }
                 }
             }
@@ -156,7 +187,31 @@ struct ResourceLibraryView: View {
             } message: {
                 Text("只删配置和密码，服务器上的漫画文件不受影响。")
             }
-            .task { await statusStore.probe(accounts: all, store: store, force: false) }
+            .confirmationDialog(
+                "删除「\(pendingDeleteABS?.title ?? "")」？",
+                isPresented: Binding(get: { pendingDeleteABS != nil },
+                                     set: { if !$0 { pendingDeleteABS = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    if let account = pendingDeleteABS {
+                        if ListenPlayerEngine.shared.currentAccountId == account.id {
+                            ListenPlayerEngine.shared.stop()
+                        }
+                        absAccounts.removeAccount(account.id)
+                        absStatusStore.forget(account.id)
+                        showToast("已删除「\(account.title)」")
+                    }
+                    pendingDeleteABS = nil
+                }
+                Button("取消", role: .cancel) { pendingDeleteABS = nil }
+            } message: {
+                Text("只删配置和密码，服务器上的有声书不受影响。")
+            }
+            .task {
+                await statusStore.probe(accounts: all, store: store, force: false)
+                await absStatusStore.probe(accounts: absAccounts.accounts, force: false)
+            }
         }
     }
 
@@ -176,6 +231,52 @@ struct ResourceLibraryView: View {
         }
         pendingOpenID = nil
         Task { await statusStore.probe(accounts: all, store: store, force: false) }
+    }
+
+    // MARK: - 听书服务器（Audiobookshelf）
+
+    @ViewBuilder
+    private var absSection: some View {
+        if !absAccounts.accounts.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("听书服务器")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: columns, spacing: 12) {
+                    ForEach(absAccounts.accounts) { account in
+                        Button {
+                            absAccounts.setActive(account.id)
+                            showToast("已切到「\(account.title)」，去「听书」页听")
+                        } label: {
+                            ABSResourceCard(
+                                account: account,
+                                status: absStatusStore.status(for: account.id),
+                                probing: absStatusStore.probing.contains(account.id),
+                                isCurrent: account.id == absAccounts.activeAccountId)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                sheet = .editABS(account)
+                            } label: {
+                                Label("编辑", systemImage: "pencil")
+                            }
+                            Button {
+                                absAccounts.setActive(account.id)
+                                showToast("已切到「\(account.title)」")
+                            } label: {
+                                Label("设为当前", systemImage: "checkmark.circle")
+                            }
+                            Button(role: .destructive) {
+                                pendingDeleteABS = account
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - 本地文件
@@ -269,6 +370,95 @@ struct ResourceLibraryView: View {
 }
 
 // MARK: - 卡片
+
+private struct ABSResourceCard: View {
+    let account: ABSAccountStore.Account
+    let status: ABSStatusStore.Status
+    let probing: Bool
+    let isCurrent: Bool
+
+    private var accent: Color { .purple }
+
+    private var dotColor: Color {
+        switch status {
+        case .online: return .green
+        case .offline: return .red.opacity(0.7)
+        case .authFailed: return .orange
+        case .unknown: return Color.secondary.opacity(0.35)
+        }
+    }
+
+    private var statusText: String {
+        switch status {
+        case .online: return "在线"
+        case .offline: return "连不上"
+        case .authFailed: return "凭据有问题"
+        case .unknown: return probing ? "检测中" : "未检测"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(account.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                ZStack {
+                    Circle()
+                        .fill(accent.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: "headphones")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(accent)
+                }
+            }
+
+            Text(account.baseURL?.host ?? account.baseURLString)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5, height: 5)
+                Text("Audiobookshelf")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if isCurrent {
+                    Text("当前")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
+                Spacer(minLength: 0)
+                Text(statusText)
+                    .font(.caption2)
+                    .foregroundStyle(status == .authFailed ? Color.orange : Color(.tertiaryLabel))
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(LinearGradient(colors: [accent.opacity(0.12),
+                                              Color(.secondarySystemGroupedBackground)],
+                                     startPoint: .topLeading,
+                                     endPoint: .bottomTrailing))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+    }
+}
 
 private struct ResourceCard: View {
     let account: AppStore.AccountRef

@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum RootTab: Hashable {
-    case shelf, files, settings
+    case shelf, listen, files, settings
 }
 
 /// 底栏用系统 `TabView` —— 液态玻璃、长按气泡、滑动过渡、推页隐藏全由系统负责。
@@ -17,13 +17,26 @@ enum RootTab: Hashable {
 struct RootTabView: View {
     @AppStorage("mangadock.tab.shelf") private var showShelf = true
     @AppStorage("mangadock.tab.files") private var showFiles = true
+    @AppStorage("mangadock.tab.listen") private var showListen = true
+    @ObservedObject private var absAccounts = ABSAccountStore.shared
+    @Environment(ListenPlayerEngine.self) private var listenEngine
 
     /// Explicit selection, so the tab bar stays put across rebuilds.
     @State private var selection: RootTab = .shelf
+    @State private var showPlayer = false
+    @Namespace private var playerNamespace
+
+    private static let artworkTransitionID = "listenArtwork"
+
+    /// 听书 Tab 只在配好 ABS 账号后出现（设置里可关）。
+    private var listenVisible: Bool {
+        showListen && absAccounts.isConfigured
+    }
 
     private var visibleTabs: [RootTab] {
         var tabs: [RootTab] = []
         if showShelf { tabs.append(.shelf) }
+        if listenVisible { tabs.append(.listen) }
         if showFiles { tabs.append(.files) }
         tabs.append(.settings)
         return tabs
@@ -34,6 +47,13 @@ struct RootTabView: View {
             if showShelf {
                 Tab("书架", systemImage: "books.vertical.fill", value: RootTab.shelf) {
                     ShelfView()
+                }
+            }
+            if listenVisible {
+                Tab("听书", systemImage: "headphones", value: RootTab.listen) {
+                    ListenHomeView(accountStore: absAccounts,
+                                   onGoToLibrary: { selection = .files },
+                                   onOpenPlayer: { showPlayer = true })
                 }
             }
             if showFiles {
@@ -47,9 +67,28 @@ struct RootTabView: View {
                 }
             }
         }
+        .tabViewBottomAccessory {
+            if listenEngine.hasBook {
+                ListenMiniPlayerView(
+                    onOpen: { showPlayer = true },
+                    artworkTransitionID: Self.artworkTransitionID,
+                    artworkTransitionNamespace: playerNamespace)
+            }
+        }
+        .fullScreenCover(isPresented: $showPlayer) {
+            ListenPlayerView(
+                artworkTransitionID: Self.artworkTransitionID,
+                artworkTransitionNamespace: playerNamespace)
+                .navigationTransition(.zoom(
+                    sourceID: Self.artworkTransitionID, in: playerNamespace))
+        }
         .onChange(of: showShelf) { _ in ensureSelectionVisible() }
         .onChange(of: showFiles) { _ in ensureSelectionVisible() }
-        .onAppear { ensureSelectionVisible() }
+        .onChange(of: listenVisible) { _ in ensureSelectionVisible() }
+        .onAppear {
+            ensureSelectionVisible()
+            listenEngine.restoreLastSession()
+        }
     }
 
     private func ensureSelectionVisible() {

@@ -105,6 +105,7 @@ struct ReadingSettingsView: View {
     @AppStorage("mangadock.theme") private var themeRaw = AppTheme.system.rawValue
     @AppStorage("mangadock.defaultLayout") private var defaultLayoutRaw = LayoutMode.grid.rawValue
     @AppStorage("mangadock.tab.shelf") private var showShelfTab = true
+    @AppStorage("mangadock.tab.listen") private var showListenTab = true
     @AppStorage("mangadock.tab.files") private var showFilesTab = true
     @AppStorage("mangadock.bangumi.enabled") private var bangumiEnabled = true
     @AppStorage("mangadock.bangumi.base") private var bangumiBase = ""
@@ -206,11 +207,22 @@ struct ReadingSettingsView: View {
 
             Section {
                 Toggle("书架", isOn: $showShelfTab)
+                Toggle("听书", isOn: $showListenTab)
                 Toggle("资源库", isOn: $showFilesTab)
             } header: {
                 Text("底栏标签")
             } footer: {
-                Text("关掉的标签会从底栏消失，数据不会删。设置页始终显示，免得把自己锁在外面。")
+                Text("关掉的标签会从底栏消失，数据不会删。设置页始终显示，免得把自己锁在外面。听书标签要在资源库里添加 Audiobookshelf 服务器后才会出现。")
+            }
+
+            Section {
+                Toggle("预加载下一章", isOn: Binding(
+                    get: { ListenPlayerEngine.shared.settings.preloadNext },
+                    set: { ListenPlayerEngine.shared.settings.setPreloadNext($0) }))
+            } header: {
+                Text("听书")
+            } footer: {
+                Text("多文件有声书播放时提前准备下一章的文件，切章不用等网络。")
             }
         }
         .navigationTitle("阅读与显示")

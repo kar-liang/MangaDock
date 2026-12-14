@@ -7,6 +7,7 @@ import SwiftUI
 /// 保存成功后 `store.isConfigured` 变真，RootView 自动切到主界面。
 struct FirstRunView: View {
     @State private var addingKind: ServerKind?
+    @State private var addingABS = false
 
     var body: some View {
         VStack(spacing: 28) {
@@ -63,7 +64,38 @@ struct FirstRunView: View {
             }
             .padding(.horizontal, 20)
 
-            Text("漫画文件留在你的服务器上，App 只负责读。\n之后可以在「资源库」里继续添加更多服务器。")
+            Button {
+                addingABS = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "headphones")
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(width: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Audiobookshelf")
+                            .font(.headline)
+                        Text("听有声书，进度与服务器同步")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 20)
+
+            Text("漫画和有声书都留在你的服务器上，App 只负责读和听。\n之后可以在「资源库」里继续添加更多服务器。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -75,6 +107,9 @@ struct FirstRunView: View {
         .background(Color(.systemGroupedBackground))
         .sheet(item: $addingKind) { kind in
             AddServerView(kind: kind)
+        }
+        .sheet(isPresented: $addingABS) {
+            ABSAccountFormView { _ in }
         }
     }
 }
