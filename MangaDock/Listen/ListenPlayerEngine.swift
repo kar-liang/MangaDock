@@ -909,6 +909,8 @@ final class ListenPlayerEngine {
     }
 
     private func updateNowPlaying() {
+        // 锁屏与播放页同口径：显示当前章的位置/时长，不显示整本
+        let hasChapter = currentChapter != nil && chapterDuration > 0
         nowPlaying.update(
             bookId: bookId,
             bookTitle: bookTitle,
@@ -917,8 +919,8 @@ final class ListenPlayerEngine {
             coverURL: coverURL,
             isPlaying: isPlaying,
             rate: effectiveSpeed,
-            position: position,
-            duration: duration,
+            position: hasChapter ? chapterPosition : position,
+            duration: hasChapter ? chapterDuration : duration,
             canNext: canNextChapter,
             canPrevious: canPreviousChapter)
     }

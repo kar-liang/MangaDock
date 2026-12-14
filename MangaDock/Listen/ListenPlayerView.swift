@@ -902,22 +902,29 @@ struct ListenPlayerView: View {
 
 // MARK: - 进度区（独立子视图，tick 只刷新这里）
 
+/// 进度区按**当前章**口径显示（Yuan 2026-12-14 定）：整本书 67 小时
+/// 的剩余时间没有参考价值，听书关心的是这一章还剩多久。拖动也只在
+/// 本章内 seek，跨章用上一章/下一章或章节列表。整本进度在「继续
+/// 收听」卡片上看。
 private struct ListenProgressSectionView: View {
     @Environment(ListenPlayerEngine.self) private var engine
     @Binding var scrubbing: Bool
+    /// 拖动中的章内位置（秒）
     @Binding var scrubPosition: Double
 
+    private var chapterDuration: Double { engine.chapterDuration }
+
     private var displayedPosition: Double {
-        scrubbing ? scrubPosition : engine.position
+        scrubbing ? scrubPosition : engine.chapterPosition
     }
 
     private var progressFraction: Double {
-        guard engine.duration > 0 else { return 0 }
-        return min(1, max(0, displayedPosition / engine.duration))
+        guard chapterDuration > 0 else { return 0 }
+        return min(1, max(0, displayedPosition / chapterDuration))
     }
 
     private var remainingTime: Double {
-        max(0, engine.duration - displayedPosition)
+        max(0, chapterDuration - displayedPosition)
     }
 
     var body: some View {
@@ -931,15 +938,6 @@ private struct ListenProgressSectionView: View {
                         .fill(Color.white)
                         .frame(width: geometry.size.width * progressFraction,
                                height: scrubbing ? 7 : 5)
-                    // 章节刻度：整本进度条上的章节分界
-                    ForEach(engine.chapters.dropFirst()) { chapter in
-                        if engine.duration > 0 {
-                            Capsule()
-                                .fill(Color.black.opacity(0.35))
-                                .frame(width: 1.5, height: scrubbing ? 7 : 5)
-                                .offset(x: geometry.size.width * chapter.start / engine.duration)
-                        }
-                    }
                     if scrubbing {
                         Circle()
                             .fill(Color.white)
@@ -954,10 +952,12 @@ private struct ListenProgressSectionView: View {
                         .onChanged { value in
                             scrubbing = true
                             let ratio = min(1, max(0, value.location.x / geometry.size.width))
-                            scrubPosition = ratio * max(engine.duration, 1)
+                            scrubPosition = ratio * max(chapterDuration, 1)
                         }
                         .onEnded { _ in
-                            engine.seek(toGlobal: scrubPosition)
+                            if let chapter = engine.currentChapter {
+                                engine.seek(toGlobal: chapter.start + scrubPosition)
+                            }
                             scrubbing = false
                         })
             }
