@@ -50,8 +50,10 @@ targets:
       properties:
         CFBundleDisplayName: 漫画坞
         CFBundleIconName: AppIcon
-        CFBundleShortVersionString: "3.5"
-        CFBundleVersion: "141"
+        # 版本号只认构建设置里的 MARKETING_VERSION / CURRENT_PROJECT_VERSION，
+        # 这里写变量引用 —— 3.6 曾因这里写死 3.5/141 导致包内版本没跟上。
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
