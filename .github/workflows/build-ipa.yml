@@ -28,6 +28,25 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos || true
 
+      # 单元测试先跑：纯逻辑回归（解析器/排序/分组/ZIP）在打包前拦下来。
+      # 模拟器型号随 runner 变，动态挑第一台可用的 iPhone，别写死名字。
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          SIM_ID=$(xcrun simctl list devices available | grep -E "iPhone" | head -1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          echo "Simulator: $SIM_ID"
+          # 模拟器测试要 ad-hoc 签名才能启动测试宿主，覆盖工程里给真机
+          # 打包用的「不签名」设置（打包那步仍然不签名）。
+          xcodebuild test \
+            -project MangaDock.xcodeproj \
+            -scheme MangaDock \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-test \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            2>&1 | tee test.log
+
       - name: Build (unsigned)
         run: |
           set -o pipefail
@@ -97,5 +116,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            test.log
           if-no-files-found: ignore
