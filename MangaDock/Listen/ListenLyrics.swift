@@ -419,17 +419,33 @@ final class ListenLyricsLoader: ObservableObject {
 }
 
 // MARK: - 字幕页
+//
+// 视觉对齐 MeloX 的 Apple Music 风格歌词（Yuan 2026-12-14 要求）：
+// 当前行在视口上方 30% 的焦点锚点处全亮微放大，邻近行按与锚点的
+// 像素距离渐进模糊+变淡（公式取自 MeloX 的 lyricDistanceBlurRadius /
+// lyricOpacity），滚动时效果随位置连续变化；手动浏览暂停跟随，
+// 停手 4 秒后自动回到当前行；长间奏（广播剧的音乐段）显示三点。
 
 struct ListenLyricsView: View {
     @Environment(ListenPlayerEngine.self) private var engine
     @Environment(\.dismiss) private var dismiss
     @StateObject private var loader = ListenLyricsLoader()
     @State private var following = true
+    @State private var resumeTask: Task<Void, Never>?
+    @State private var rowHeights: [Int: CGFloat] = [:]
+
+    private static let focusPosition: CGFloat = 0.30
+    private static let fontSize: CGFloat = 26
+    private static let rowSpacing: CGFloat = 10
+    private static let scrollSpring = Animation.spring(response: 0.55,
+                                                       dampingFraction: 0.88)
+    private static let focusSpring = Animation.spring(response: 0.45,
+                                                      dampingFraction: 0.85)
 
     var body: some View {
         NavigationStack {
             ZStack {
-                Color.black.ignoresSafeArea()
+                background
                 content
             }
             .navigationTitle(engine.currentChapter?.title ?? "字幕")
@@ -449,12 +465,33 @@ struct ListenLyricsView: View {
         .presentationDetents([.large])
         .task(id: "\(engine.bookId ?? "")|\(engine.currentTrackIndex)") {
             following = true
+            resumeTask?.cancel()
             guard let bookId = engine.bookId,
                   let accountId = engine.currentAccountId else { return }
             await loader.load(bookId: bookId, accountId: accountId,
                               trackIndex: engine.currentTrackIndex,
                               trackStartOffset: engine.currentTrackStartOffset)
         }
+        .onDisappear { resumeTask?.cancel() }
+    }
+
+    private var background: some View {
+        ZStack {
+            Color.black
+            ListenCoverImage(accountId: engine.currentAccountId ?? "",
+                             bookId: engine.bookId ?? "",
+                             url: engine.coverURL, cornerRadius: 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .blur(radius: 70)
+                .scaleEffect(1.35)
+                .opacity(0.5)
+            Color.black.opacity(0.42)
+            LinearGradient(
+                colors: [.black.opacity(0.3), .clear, .black.opacity(0.55)],
+                startPoint: .top, endPoint: .bottom)
+        }
+        .ignoresSafeArea()
+        .clipped()
     }
 
     @ViewBuilder
@@ -498,81 +535,318 @@ struct ListenLyricsView: View {
         }
     }
 
+    // MARK: 间奏
+
+    private struct InterludeGap: Equatable {
+        let afterIndex: Int
+        let start: Double
+        let end: Double
+    }
+
+    /// 相邻两行间隔明显超过前一行朗读时长时，中间是间奏（音乐/音效段）
+    private func interludeGaps(_ lyrics: LoadedLyrics) -> [InterludeGap] {
+        guard lyrics.timed else { return [] }
+        var gaps: [InterludeGap] = []
+        let lines = lyrics.lines
+        for i in lines.indices.dropLast() {
+            guard let time = lines[i].time, let next = lines[i + 1].time
+            else { continue }
+            let start = lyrics.basis.globalTime(for: time)
+            let end = lyrics.basis.globalTime(for: next)
+            let estimated = min(max(Double(lines[i].text.count) / 4.5, 2), 15)
+            if end - start > estimated + 4 {
+                gaps.append(InterludeGap(afterIndex: lines[i].index,
+                                         start: start + estimated, end: end))
+            }
+        }
+        return gaps
+    }
+
+    private func activeInterlude(_ gaps: [InterludeGap],
+                                 position: Double) -> InterludeGap? {
+        gaps.first { position >= $0.start + 1 && position < $0.end }
+    }
+
+    private func scrollTargetID(lyrics: LoadedLyrics,
+                                gaps: [InterludeGap]) -> String? {
+        guard lyrics.timed else { return nil }
+        if let gap = activeInterlude(gaps, position: engine.position) {
+            return "interlude-\(gap.afterIndex)"
+        }
+        let current = lyrics.currentLineIndex(atGlobalPosition: engine.position) ?? 0
+        return "line-\(current)"
+    }
+
+    // MARK: 列表
+
     private func lyricsList(_ lyrics: LoadedLyrics) -> some View {
+        let gaps = interludeGaps(lyrics)
+        let position = engine.position
+        let activeGap = activeInterlude(gaps, position: position)
         let currentIndex = lyrics.timed
-            ? lyrics.currentLineIndex(atGlobalPosition: engine.position) : nil
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 16) {
-                    ForEach(lyrics.lines) { line in
-                        lyricRow(line, isCurrent: line.index == currentIndex,
-                                 lyrics: lyrics)
-                            .id(line.index)
-                    }
-                }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 32)
-            }
-            .scrollIndicators(.hidden)
-            .onScrollPhaseChange { _, phase in
-                if phase == .interacting { following = false }
-            }
-            .onChange(of: currentIndex) { _, index in
-                guard following, let index else { return }
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo(index, anchor: .center)
-                }
-            }
-            .onAppear {
-                if let currentIndex {
-                    proxy.scrollTo(currentIndex, anchor: .center)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if lyrics.timed && !following {
-                    Button {
-                        following = true
-                        if let currentIndex {
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                proxy.scrollTo(currentIndex, anchor: .center)
+            ? lyrics.currentLineIndex(atGlobalPosition: position) : nil
+        let displayCurrent = activeGap == nil ? (currentIndex ?? 0) : nil
+        let targetID = scrollTargetID(lyrics: lyrics, gaps: gaps)
+        return GeometryReader { geometry in
+            let viewportHeight = geometry.size.height
+            let focusAnchorY = viewportHeight * Self.focusPosition
+            let stride = (displayCurrent.flatMap { rowHeights[$0] } ?? 34)
+                + Self.rowSpacing + 16
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
+                        ForEach(lyrics.lines) { line in
+                            lyricRow(line,
+                                     isCurrent: lyrics.timed
+                                        && line.index == displayCurrent,
+                                     lyrics: lyrics,
+                                     focusAnchorY: focusAnchorY,
+                                     viewportHeight: viewportHeight,
+                                     stride: stride)
+                                .id("line-\(line.index)")
+                            if let gap = gaps.first(where: {
+                                $0.afterIndex == line.index
+                            }) {
+                                interludeRow(gap,
+                                             isActive: gap == activeGap,
+                                             position: position,
+                                             focusAnchorY: focusAnchorY,
+                                             viewportHeight: viewportHeight,
+                                             stride: stride)
+                                    .id("interlude-\(gap.afterIndex)")
                             }
                         }
-                    } label: {
-                        Label("回到当前行", systemImage: "location.fill")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.white.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.white)
                     }
-                    .padding(16)
+                    .padding(.horizontal, 18)
+                    .padding(.top, lyrics.timed ? focusAnchorY : 24)
+                    .padding(.bottom, lyrics.timed
+                             ? viewportHeight * (1 - Self.focusPosition)
+                             : 32)
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                Text(lyrics.sourceName)
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.4))
-                    .padding(.bottom, 6)
+                .scrollIndicators(.hidden)
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.05),
+                            .init(color: .black, location: 0.93),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top, endPoint: .bottom)
+                }
+                .onScrollPhaseChange { _, phase in
+                    switch phase {
+                    case .interacting:
+                        following = false
+                        resumeTask?.cancel()
+                    case .idle:
+                        scheduleResume(proxy: proxy, lyrics: lyrics)
+                    default:
+                        break
+                    }
+                }
+                .onChange(of: targetID) { _, target in
+                    guard following, let target else { return }
+                    withAnimation(Self.scrollSpring) {
+                        proxy.scrollTo(target,
+                                       anchor: UnitPoint(x: 0.5,
+                                                         y: Self.focusPosition))
+                    }
+                }
+                .onAppear {
+                    if let targetID {
+                        proxy.scrollTo(targetID,
+                                       anchor: UnitPoint(x: 0.5,
+                                                         y: Self.focusPosition))
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if lyrics.timed && !following {
+                        Button {
+                            following = true
+                            resumeTask?.cancel()
+                            if let targetID {
+                                withAnimation(Self.scrollSpring) {
+                                    proxy.scrollTo(
+                                        targetID,
+                                        anchor: UnitPoint(x: 0.5,
+                                                          y: Self.focusPosition))
+                                }
+                            }
+                        } label: {
+                            Label("回到当前行", systemImage: "location.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.16),
+                                            in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .padding(16)
+                    }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    Text(lyrics.sourceName)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.4))
+                        .padding(.bottom, 6)
+                }
             }
         }
     }
 
+    /// 手动浏览停手 4 秒后自动回到当前行（MeloX 的 auto-follow 逻辑）
+    private func scheduleResume(proxy: ScrollViewProxy, lyrics: LoadedLyrics) {
+        guard lyrics.timed, !following else { return }
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, !following else { return }
+            following = true
+            if let target = scrollTargetID(lyrics: lyrics,
+                                           gaps: interludeGaps(lyrics)) {
+                withAnimation(Self.scrollSpring) {
+                    proxy.scrollTo(target,
+                                   anchor: UnitPoint(x: 0.5,
+                                                     y: Self.focusPosition))
+                }
+            }
+        }
+    }
+
+    // MARK: 行
+
     private func lyricRow(_ line: LyricLine, isCurrent: Bool,
-                          lyrics: LoadedLyrics) -> some View {
+                          lyrics: LoadedLyrics, focusAnchorY: CGFloat,
+                          viewportHeight: CGFloat,
+                          stride: CGFloat) -> some View {
         Button {
             if let time = line.time {
                 engine.seek(toGlobal: lyrics.basis.globalTime(for: time))
                 following = true
+                resumeTask?.cancel()
             }
         } label: {
             Text(line.text)
-                .font(isCurrent ? .title3.weight(.semibold) : .body)
-                .foregroundStyle(isCurrent ? .white : .white.opacity(0.5))
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
+                .font(lyrics.timed
+                      ? .system(size: Self.fontSize, weight: .heavy)
+                      : .system(size: 19, weight: .medium))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.leading)
+                .lineSpacing(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LyricRowButtonStyle())
         .disabled(line.time == nil)
+        .scaleEffect(isCurrent ? 1.03 : 1, anchor: .leading)
+        .opacity(lyrics.timed ? (isCurrent ? 1 : 0.52) : 0.88)
+        .animation(Self.focusSpring, value: isCurrent)
+        .modifier(LyricDistanceEffect(focusAnchorY: focusAnchorY,
+                                      viewportHeight: viewportHeight,
+                                      stride: stride,
+                                      enabled: lyrics.timed))
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+            if abs((rowHeights[line.index] ?? 0) - height) > 0.5 {
+                rowHeights[line.index] = height
+            }
+        }
+    }
+
+    private func interludeRow(_ gap: InterludeGap, isActive: Bool,
+                              position: Double, focusAnchorY: CGFloat,
+                              viewportHeight: CGFloat,
+                              stride: CGFloat) -> some View {
+        let progress = min(max((position - gap.start)
+                               / max(gap.end - gap.start, 0.1), 0), 1)
+        return Button {
+            engine.seek(toGlobal: gap.start)
+            following = true
+            resumeTask?.cancel()
+        } label: {
+            HStack(spacing: 7) {
+                ForEach(0..<3, id: \.self) { dot in
+                    let fill = isActive
+                        ? min(max(progress * 3 - Double(dot), 0), 1) : 0
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 10, height: 10)
+                        .opacity(0.25 + 0.75 * fill)
+                        .scaleEffect(1 + 0.2 * fill)
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(isActive ? 1 : 0.52)
+        .animation(Self.focusSpring, value: isActive)
+        .modifier(LyricDistanceEffect(focusAnchorY: focusAnchorY,
+                                      viewportHeight: viewportHeight,
+                                      stride: stride,
+                                      enabled: true))
+    }
+}
+
+/// 距离效果：按行中心与焦点锚点的像素距离算模糊与透明度，
+/// 公式与 MeloX 的 lyricDistanceBlurRadius / lyricOpacity 一致；
+/// visualEffect 随滚动连续求值，自动滚动与手动浏览都顺滑。
+private struct LyricDistanceEffect: ViewModifier {
+    let focusAnchorY: CGFloat
+    let viewportHeight: CGFloat
+    let stride: CGFloat
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.visualEffect { content, geometry in
+                let frame = geometry.frame(in: .scrollView(axis: .vertical))
+                let distance = abs(frame.midY - focusAnchorY)
+                let lineDistance = distance / max(stride, 1)
+                let blur = min(max(lineDistance - 1.35, 0) * 3.1, 10) * 0.8
+                let opacity = Self.distanceOpacity(lineDistance)
+                    * Self.bottomReveal(frame: frame,
+                                        viewportHeight: viewportHeight)
+                return content
+                    .blur(radius: blur)
+                    .opacity(opacity)
+            }
+        } else {
+            content
+        }
+    }
+
+    private static func distanceOpacity(_ lineDistance: CGFloat) -> Double {
+        switch lineDistance {
+        case ...1:
+            return Double(1 - lineDistance * 0.44)
+        case ...2:
+            return Double(0.56 - (lineDistance - 1) * 0.22)
+        default:
+            return max(0.12, Double(0.34 - (lineDistance - 2) * 0.07))
+        }
+    }
+
+    private static func bottomReveal(frame: CGRect,
+                                     viewportHeight: CGFloat) -> Double {
+        let revealDistance = min(max(frame.height * 0.8, 32), 72)
+        let progress = (viewportHeight - frame.minY) / revealDistance
+        return Double(min(max(progress, 0), 1))
+    }
+}
+
+/// 行按下时的高亮底（MeloX 的 press interaction 口径）
+private struct LyricRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                Color.white.opacity(configuration.isPressed ? 0.12 : 0),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .animation(.easeOut(duration: 0.15),
+                       value: configuration.isPressed)
     }
 }

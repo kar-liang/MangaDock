@@ -336,6 +336,36 @@ private struct ListenAirPlayRoutePicker: UIViewRepresentable {
 
 // MARK: - 全屏播放页
 
+/// 播放页的飞行封面：独立成 Equatable 子视图，引擎每秒数次的进度
+/// 刷新不会重跑它的 body，缩放动画不被打断。阴影在 scaleEffect
+/// 之前，栅格化一次后随图面变换；两条动画分别由 isPlaying 与
+/// showChapters 触发（后者排在外层，两者同帧变化时以章节 morph 为准）。
+private struct ListenFlyingCover: View, Equatable {
+    let accountId: String
+    let bookId: String
+    let coverURL: URL?
+    let side: CGFloat
+    let scale: CGFloat
+    let center: CGPoint
+    let isPlaying: Bool
+    let showChapters: Bool
+
+    var body: some View {
+        ListenCoverImage(accountId: accountId, bookId: bookId,
+                         url: coverURL, cornerRadius: 12)
+            .frame(width: side, height: side)
+            .shadow(color: .black.opacity(0.32), radius: 24, x: 0, y: 14)
+            .scaleEffect(scale)
+            .position(x: center.x, y: center.y)
+            .animation(isPlaying
+                       ? .spring(response: 0.42, dampingFraction: 0.78)
+                       : .spring(response: 0.45, dampingFraction: 0.9),
+                       value: isPlaying)
+            .animation(.smooth(duration: 0.30), value: showChapters)
+            .allowsHitTesting(false)
+    }
+}
+
 struct ListenPlayerView: View {
     @Environment(ListenPlayerEngine.self) private var engine
     @Environment(ListenPlaybackSettingsStore.self) private var settingsStore
@@ -350,7 +380,6 @@ struct ListenPlayerView: View {
     @State private var scrubbing = false
     @State private var scrubPosition: Double = 0
     @State private var extractor = ListenCoverColorExtractor()
-    @State private var coverScale: CGFloat = 0.74
 
     private enum Panel: String, Identifiable {
         case speed, sleep, lyrics
@@ -532,21 +561,17 @@ struct ListenPlayerView: View {
         }
     }
 
-    private func coverArtwork(side: CGFloat) -> some View {
-        ListenCoverImage(accountId: engine.currentAccountId ?? "",
-                         bookId: engine.bookId ?? "",
-                         url: engine.coverURL, cornerRadius: 12)
-            .frame(width: side, height: side)
-    }
-
     /// 封面缩放只走 scaleEffect（固定尺寸图面），不动画 frame：
-    /// 改 frame 会让图片每帧重新排版采样，放大靠回弹掩盖、缩小就露出生硬
-    /// 和重影（Yuan 2026-12-14 录屏反馈）。放大用带一点回弹的弹簧，
-    /// 缩小用无回弹的平滑弹簧，两边都顺。
+    /// 改 frame 会让图片每帧重新排版采样（Yuan 2026-12-14 录屏反馈）。
+    /// 目标缩放直接由 isPlaying / showChapters 在同一次渲染里推导，
+    /// 不再经 onChange 写状态——旧写法状态写入与动画触发不在同一事务，
+    /// 时而动画时而直接跳变（3.11 真机反馈「有时候放大不顺、
+    /// 有时候缩小不顺」）。阴影固定在缩放之前，栅格化一次后随图面
+    /// 一起变换，不再逐帧重算大半径模糊。
     private func flyingCover(zoneWidth: CGFloat, zoneHeight: CGFloat,
                              side: CGFloat) -> some View {
         let thumbScale = (thumbFrame.width > 0 ? thumbFrame.width : 72) / side
-        let scale = showChapters ? thumbScale : coverScale
+        let scale = showChapters ? thumbScale : (engine.isPlaying ? 1 : 0.74)
         let center: CGPoint = {
             if showChapters {
                 return thumbFrame.width > 0
@@ -557,23 +582,15 @@ struct ListenPlayerView: View {
                 ? CGPoint(x: bigFullFrame.midX, y: bigFullFrame.midY)
                 : CGPoint(x: zoneWidth / 2, y: zoneHeight / 2)
         }()
-        return coverArtwork(side: side)
-            .scaleEffect(scale)
-            .shadow(color: .black.opacity(
-                        showChapters ? 0 : (engine.isPlaying ? 0.34 : 0.18)),
-                    radius: showChapters ? 0 : (engine.isPlaying ? 26 : 14),
-                    x: 0, y: showChapters ? 0 : (engine.isPlaying ? 15 : 8))
-            .position(x: center.x, y: center.y)
-            .animation(Self.queueMorphAnimation, value: showChapters)
-            .animation(engine.isPlaying
-                       ? .spring(response: 0.42, dampingFraction: 0.78)
-                       : .spring(response: 0.45, dampingFraction: 0.9),
-                       value: engine.isPlaying)
-            .allowsHitTesting(false)
-            .onAppear { coverScale = engine.isPlaying ? 1 : 0.74 }
-            .onChange(of: engine.isPlaying) { _, isPlaying in
-                coverScale = isPlaying ? 1 : 0.74
-            }
+        return ListenFlyingCover(
+            accountId: engine.currentAccountId ?? "",
+            bookId: engine.bookId ?? "",
+            coverURL: engine.coverURL,
+            side: side,
+            scale: scale,
+            center: center,
+            isPlaying: engine.isPlaying,
+            showChapters: showChapters)
     }
 
     // MARK: 标题行
