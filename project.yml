@@ -39,8 +39,8 @@ targets:
         PRODUCT_NAME: MangaDock
         PRODUCT_BUNDLE_IDENTIFIER: com.karliang.mangadock
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "3.4"
-        CURRENT_PROJECT_VERSION: "140"
+        MARKETING_VERSION: "3.5"
+        CURRENT_PROJECT_VERSION: "141"
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: Support/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -50,8 +50,8 @@ targets:
       properties:
         CFBundleDisplayName: 漫画坞
         CFBundleIconName: AppIcon
-        CFBundleShortVersionString: "3.4"
-        CFBundleVersion: "140"
+        CFBundleShortVersionString: "3.5"
+        CFBundleVersion: "141"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -72,12 +72,31 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         ITSAppUsesNonExemptEncryption: false
 
+  # 单元测试：只测纯逻辑（解析器、排序、分组、ZIP），不碰 UI 和网络。
+  # 这些是最容易改出回归又最难在真机上看出来的地方 —— 3.3 的大模型解析
+  # 和 3.4 的长图分片都是靠离线验证过的用例，这里把它们固化成 CI 门禁。
+  MangaDockTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: MangaDockTests
+    dependencies:
+      - target: MangaDock
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.karliang.mangadock.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+
 schemes:
   MangaDock:
     build:
       targets:
         MangaDock: all
+        MangaDockTests: [test]
     run:
       config: Debug
+    test:
+      targets:
+        - MangaDockTests
     archive:
       config: Release

@@ -148,7 +148,8 @@ enum ComicOCR {
 
     /// 重叠区里的同一行会被相邻两片各认一次：文字相同且位置重合的，
     /// 只留置信度高的那条。位置不重合的同文行（比如两处一样的拟声词）不误删。
-    private static func deduplicate(_ lines: [BubbleGrouper.Line]) -> [BubbleGrouper.Line] {
+    /// internal 而不是 private：单元测试要直接覆盖这条去重逻辑。
+    static func deduplicate(_ lines: [BubbleGrouper.Line]) -> [BubbleGrouper.Line] {
         var kept: [BubbleGrouper.Line] = []
         for line in lines {
             if let dup = kept.firstIndex(where: { isSameLine($0, line) }) {
