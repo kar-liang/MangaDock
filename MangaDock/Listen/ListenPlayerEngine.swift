@@ -1,0 +1,839 @@
+import AVFoundation
+import Foundation
+import Observation
+import UIKit
+
+/// 有声书播放引擎：XMGO 的 PlayerEngine 移植改造。
+/// 原样保留真机验过的部分：音频会话激活/让出时机、音量条修复、
+/// 缓冲状态守卫、打断与路由变化处理、epoch 竞态防护、定时关闭。
+/// 改造点：队列从「一集一个 Track」换成「一本书的章节表」——
+/// 多文件书切章 = 换流，单文件书切章 = 同一条流内 seek（章节偏移模式）；
+/// 解析从「每集 resolve」换成「开书建 ABS session 拿全部流」；
+/// 进度真相在服务器，本地只存冷启动恢复用的快照。
+
+enum ListenPlayerState: Equatable {
+    case idle, loading, playing, paused, ended, failed
+}
+
+/// 冷启动恢复快照（本地只为迷你条/播放页先有内容，进度以服务器为准）。
+struct ListenSnapshot: Codable {
+    var accountId: String
+    var bookId: String
+    var bookTitle: String
+    var author: String
+    var coverURLString: String?
+    var chapters: [ListenChapter]
+    var chapterIndex: Int
+    var position: Double
+    var totalDuration: Double
+}
+
+@MainActor
+@Observable
+final class ListenPlayerEngine {
+    static let shared = ListenPlayerEngine(
+        settings: ListenPlaybackSettingsStore(),
+        accountStore: .shared)
+
+    // MARK: 可观察状态（播放页/迷你条/锁屏读这些）
+
+    private(set) var state: ListenPlayerState = .idle
+    private(set) var isPlaying = false
+    private(set) var isBuffering = false
+    /// 整本时间轴上的位置（秒）
+    private(set) var position: TimeInterval = 0
+    /// 整本总时长（秒）
+    private(set) var duration: TimeInterval = 0
+    private(set) var effectiveSpeed: Double = 1
+    private(set) var statusMessage: String?
+    private(set) var errorMessage: String?
+    private(set) var sleepRequest: ListenSleepRequest?
+    private(set) var sleepWaitingForEnd = false
+    private(set) var sleepRemaining: TimeInterval?
+
+    private(set) var bookId: String?
+    private(set) var bookTitle = ""
+    private(set) var author = ""
+    private(set) var coverURL: URL?
+    private(set) var chapters: [ListenChapter] = []
+    private(set) var chapterIndex = 0
+    private(set) var isTranscoded = false
+
+    var currentChapter: ListenChapter? {
+        chapters.indices.contains(chapterIndex) ? chapters[chapterIndex] : nil
+    }
+    var hasBook: Bool { bookId != nil }
+    var chapterPosition: TimeInterval {
+        guard let chapter = currentChapter else { return 0 }
+        return max(0, position - chapter.start)
+    }
+    var chapterDuration: TimeInterval { currentChapter?.duration ?? 0 }
+    var canNextChapter: Bool { chapterIndex + 1 < chapters.count }
+    var canPreviousChapter: Bool { chapterIndex > 0 || chapterPosition > 3 }
+
+    // MARK: 依赖与内部状态
+
+    @ObservationIgnored let settings: ListenPlaybackSettingsStore
+    @ObservationIgnored private let accountStore: ABSAccountStore
+    @ObservationIgnored private let sink = ABSProgressSink()
+    @ObservationIgnored private let sleepPolicy = ListenSleepPolicy()
+    @ObservationIgnored private let nowPlaying = ListenNowPlayingController()
+    @ObservationIgnored private let player = AVPlayer()
+    @ObservationIgnored private let defaults: UserDefaults
+
+    @ObservationIgnored private var client: ABSClient?
+    @ObservationIgnored private var accountId: String?
+    @ObservationIgnored private var streams: [ListenTrackStream] = []
+    @ObservationIgnored private var loadedStreamIndex: Int?
+    @ObservationIgnored private var prefetched: (streamIndex: Int, item: AVPlayerItem)?
+    @ObservationIgnored private var epoch = 0
+    @ObservationIgnored private var wantsPlayback = false
+    @ObservationIgnored private var interrupted = false
+    @ObservationIgnored private var sessionActive = false
+    @ObservationIgnored private var needsLoad = false
+    @ObservationIgnored private var pendingGlobalStart: TimeInterval?
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
+    @ObservationIgnored private var itemTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var sessionTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var lastSinkReport = Date.distantPast
+    @ObservationIgnored private var lastSnapshotSave = Date.distantPast
+    @ObservationIgnored private var chapterEndHandledFor: Int?
+
+    private static let snapshotKey = "mangadock.listen.snapshot.v1"
+
+    init(settings: ListenPlaybackSettingsStore, accountStore: ABSAccountStore,
+         defaults: UserDefaults = .standard) {
+        self.settings = settings
+        self.accountStore = accountStore
+        self.defaults = defaults
+        self.effectiveSpeed = settings.global.speed
+        configurePlayer()
+        configureRemoteCommands()
+    }
+
+    deinit {
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        statusObservation?.invalidate()
+        timeControlObservation?.invalidate()
+        for token in itemTokens + sessionTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    // MARK: - 装配
+
+    private func configurePlayer() {
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.tick() }
+        }
+        timeControlObservation = player.observe(
+            \.timeControlStatus, options: [.new]
+        ) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                MainActor.assumeIsolated { self.syncPlayState() }
+            }
+        }
+        let center = NotificationCenter.default
+        sessionTokens.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main
+        ) { [weak self] notice in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.handleInterruption(notice) }
+        })
+        sessionTokens.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] notice in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.handleRouteChange(notice) }
+        })
+        // XMGO 真机修复：暂停时不立刻让出会话（音量条靠会话写入），
+        // 退到后台时才让出；播放中不受影响。
+        sessionTokens.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.deactivateSessionIfPaused() }
+        })
+    }
+
+    private func configureRemoteCommands() {
+        nowPlaying.onPlay = { [weak self] in self?.play() }
+        nowPlaying.onPause = { [weak self] in self?.pause() }
+        nowPlaying.onTogglePlayPause = { [weak self] in self?.togglePlayPause() }
+        nowPlaying.onNextChapter = { [weak self] in self?.nextChapter() }
+        nowPlaying.onPreviousChapter = { [weak self] in self?.previousChapter() }
+        nowPlaying.onSeek = { [weak self] position in self?.seek(toGlobal: position) }
+        nowPlaying.onRateChange = { [weak self] rate in self?.setSpeed(rate) }
+        nowPlaying.onSkip = { [weak self] delta in self?.skip(by: delta) }
+        nowPlaying.configure()
+    }
+
+    // MARK: - 开书
+
+    /// 打开一本书并播放。startChapter 指定时从该章开头播（忽略断点）；
+    /// 否则按服务器断点续播。
+    func play(book: ABSBookDetail, account: ABSAccountStore.Account,
+              startChapter: Int? = nil, resumeOverride: Double? = nil) {
+        endCurrentBook()
+        epoch += 1
+        let myEpoch = epoch
+        bookId = book.id
+        accountId = account.id
+        bookTitle = book.title
+        author = book.authorText
+        duration = book.totalDuration
+        chapters = []
+        chapterIndex = 0
+        position = 0
+        state = .loading
+        isBuffering = true
+        errorMessage = nil
+        statusMessage = nil
+        wantsPlayback = true
+        needsLoad = false
+        refreshEffectiveSpeed()
+        updateNowPlaying()
+
+        guard let client = accountStore.client(for: account) else {
+            failMessage("服务器地址无效")
+            return
+        }
+        self.client = client
+        coverURL = book.hasCover ? client.coverURL(itemId: book.id) : nil
+        diag("listen", "开始播放 《\(book.title)》")
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let session = try await client.play(itemId: book.id,
+                                                    deviceId: self.accountStore.deviceId)
+                guard self.epoch == myEpoch, self.bookId == book.id else { return }
+                let serverProgress = try? await client.progress(itemId: book.id)
+                guard self.epoch == myEpoch, self.bookId == book.id else { return }
+
+                self.sink.attach(client: client, sessionId: session.id)
+                self.isTranscoded = session.isTranscoded
+                self.duration = session.duration > 0 ? session.duration : book.totalDuration
+                self.streams = session.audioTracks.sorted { $0.index < $1.index }.compactMap { track in
+                    guard let url = client.streamURL(contentUrl: track.contentUrl) else { return nil }
+                    return ListenTrackStream(index: track.index, startOffset: track.startOffset,
+                                             duration: track.duration, url: url)
+                }
+                guard !self.streams.isEmpty else {
+                    self.failMessage("服务器没有返回可播的音频流")
+                    return
+                }
+                self.chapters = ListenChapterMath.buildChapters(
+                    detailChapters: session.chapters.isEmpty ? book.media.chapters : session.chapters,
+                    tracks: session.audioTracks,
+                    totalDuration: self.duration,
+                    bookTitle: book.title)
+                diag("listen", "会话建立 《\(book.title)》 章节 \(self.chapters.count) 流 \(self.streams.count)\(session.isTranscoded ? "（转码）" : "")")
+
+                let start: Double
+                if let startChapter, self.chapters.indices.contains(startChapter) {
+                    start = self.chapters[startChapter].start
+                } else {
+                    // 本地快照（冷启动恢复）与服务器断点取较大者，已听完回 0
+                    start = ABSResume.startTime(
+                        playCurrentTime: max(session.currentTime, resumeOverride ?? 0),
+                        serverProgress: serverProgress ?? nil)
+                }
+                self.sink.playbackStarted(bookId: book.id, position: start)
+                self.loadChapter(containing: start, autoplay: true)
+            } catch {
+                guard self.epoch == myEpoch else { return }
+                diag("listen", "开书失败 《\(book.title)》 \(error.localizedDescription)")
+                self.fail(error)
+            }
+        }
+    }
+
+    /// 冷启动恢复：只恢复展示与位置，流在第一次播放时重建 session。
+    func restoreLastSession() {
+        guard bookId == nil,
+              let data = defaults.data(forKey: Self.snapshotKey),
+              let snapshot = try? JSONDecoder().decode(ListenSnapshot.self, from: data),
+              accountStore.accounts.contains(where: { $0.id == snapshot.accountId })
+        else { return }
+        accountId = snapshot.accountId
+        bookId = snapshot.bookId
+        bookTitle = snapshot.bookTitle
+        author = snapshot.author
+        coverURL = snapshot.coverURLString.flatMap(URL.init(string:))
+        chapters = snapshot.chapters
+        chapterIndex = min(max(snapshot.chapterIndex, 0), max(0, snapshot.chapters.count - 1))
+        position = snapshot.position
+        duration = snapshot.totalDuration
+        needsLoad = true
+        state = .paused
+        refreshEffectiveSpeed()
+        updateNowPlaying()
+    }
+
+    /// 停播并清空（删账号/切账号时用）。
+    func stop() {
+        endCurrentBook()
+        epoch += 1
+        wantsPlayback = false
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        loadedStreamIndex = nil
+        prefetched = nil
+        bookId = nil
+        accountId = nil
+        bookTitle = ""
+        author = ""
+        coverURL = nil
+        chapters = []
+        chapterIndex = 0
+        position = 0
+        duration = 0
+        state = .idle
+        isPlaying = false
+        isBuffering = false
+        statusMessage = nil
+        errorMessage = nil
+        cancelSleep()
+        nowPlaying.clear()
+        defaults.removeObject(forKey: Self.snapshotKey)
+    }
+
+    private func endCurrentBook() {
+        guard let bookId else { return }
+        saveSnapshot(force: true)
+        sink.playbackEnded(bookId: bookId, position: position, duration: duration)
+    }
+
+    // MARK: - 传输控制
+
+    func togglePlayPause() {
+        if wantsPlayback { pause() } else { play() }
+    }
+
+    func play() {
+        guard bookId != nil else { return }
+        if needsLoad {
+            reopenSession()
+            return
+        }
+        wantsPlayback = true
+        activateSessionAndPlay()
+    }
+
+    func pause() {
+        wantsPlayback = false
+        player.pause()
+        if state == .playing || state == .loading { state = .paused }
+        isPlaying = false
+        saveSnapshot(force: true)
+        if let bookId {
+            sink.playbackPaused(bookId: bookId, position: position, duration: duration)
+        }
+        updateNowPlaying()
+    }
+
+    func nextChapter() {
+        guard hasBook else { return }
+        if sleepPolicy.poll() {
+            fireSleep()
+            return
+        }
+        guard let target = ListenChapterMath.nextTarget(global: position, chapters: chapters) else {
+            wantsPlayback = false
+            player.pause()
+            state = .paused
+            statusMessage = "已是最后一章"
+            updateNowPlaying()
+            return
+        }
+        seek(toGlobal: target, autoplay: true)
+    }
+
+    func previousChapter() {
+        guard hasBook else { return }
+        let target = ListenChapterMath.previousTarget(global: position, chapters: chapters)
+        seek(toGlobal: target, autoplay: true)
+    }
+
+    func playChapter(_ index: Int) {
+        guard chapters.indices.contains(index) else { return }
+        seek(toGlobal: chapters[index].start, autoplay: true)
+    }
+
+    func skip(by delta: TimeInterval) {
+        guard hasBook else { return }
+        seek(toGlobal: position + delta, autoplay: wantsPlayback)
+    }
+
+    func seek(toGlobal seconds: Double) {
+        seek(toGlobal: seconds, autoplay: wantsPlayback)
+    }
+
+    private func seek(toGlobal seconds: Double, autoplay: Bool) {
+        guard hasBook, seconds.isFinite else { return }
+        let target = min(max(0, seconds), duration > 0 ? duration : seconds)
+        position = target
+        chapterEndHandledFor = nil
+        if needsLoad {
+            chapterIndex = ListenChapterMath.chapterIndex(forGlobalTime: target, chapters: chapters)
+            saveSnapshot(force: true)
+            updateNowPlaying()
+            if autoplay { reopenSession() }
+            return
+        }
+        loadChapter(containing: target, autoplay: autoplay)
+    }
+
+    func retry() {
+        guard hasBook else { return }
+        needsLoad = true
+        reopenSession()
+    }
+
+    // MARK: - 倍速与定时关闭
+
+    var hasBookSpeed: Bool { settings.hasBookSpeed(bookId) }
+
+    func setSpeed(_ value: Double) {
+        settings.setSpeed(value, forBook: bookId)
+        refreshEffectiveSpeed()
+        if isPlaying {
+            player.rate = Float(effectiveSpeed)
+        }
+        updateNowPlaying()
+    }
+
+    func setSleep(_ request: ListenSleepRequest) {
+        let request = request.clamped()
+        settings.setSleepPreset(request)
+        sleepPolicy.arm(request)
+        sleepRequest = sleepPolicy.request
+        sleepWaitingForEnd = false
+        sleepRemaining = sleepPolicy.remaining
+        statusMessage = nil
+    }
+
+    func cancelSleep() {
+        sleepPolicy.cancel()
+        sleepRequest = nil
+        sleepWaitingForEnd = false
+        sleepRemaining = nil
+    }
+
+    private func fireSleep() {
+        cancelSleep()
+        wantsPlayback = false
+        player.pause()
+        state = .paused
+        isPlaying = false
+        statusMessage = "定时关闭，已暂停"
+        saveSnapshot(force: true)
+        if let bookId {
+            sink.playbackPaused(bookId: bookId, position: position, duration: duration)
+        }
+        updateNowPlaying()
+    }
+
+    // MARK: - 章节加载（偏移模式核心）
+
+    private func reopenSession() {
+        guard let bookId, let accountId,
+              let account = accountStore.accounts.first(where: { $0.id == accountId })
+        else { return }
+        let resumeAt = position
+        let title = bookTitle
+        Task { [weak self] in
+            guard let self, let client = self.accountStore.client(for: account) else { return }
+            do {
+                let detail = try await client.item(id: bookId)
+                guard self.bookId == bookId else { return }
+                self.play(book: detail, account: account,
+                          resumeOverride: resumeAt > 0 ? resumeAt : nil)
+                _ = title
+            } catch {
+                guard self.bookId == bookId else { return }
+                self.fail(error)
+            }
+        }
+    }
+
+    /// 定位到包含 global 的章节：同流只 seek，跨流换 item。
+    private func loadChapter(containing global: Double, autoplay: Bool) {
+        guard !chapters.isEmpty, !streams.isEmpty else { return }
+        let targetChapter = ListenChapterMath.chapterIndex(forGlobalTime: global, chapters: chapters)
+        let chapter = chapters[targetChapter]
+        chapterIndex = targetChapter
+        chapterEndHandledFor = nil
+        wantsPlayback = autoplay
+        errorMessage = nil
+        statusMessage = nil
+        position = global
+        refreshEffectiveSpeed()
+
+        let stream = streams[chapter.trackIndex]
+        let itemTime = ListenChapterMath.itemTime(global: global, trackStartOffset: stream.startOffset)
+        if loadedStreamIndex == chapter.trackIndex, player.currentItem != nil {
+            if player.currentItem?.status == .readyToPlay {
+                seekInternal(to: itemTime, thenPlay: autoplay)
+            } else {
+                pendingGlobalStart = global
+            }
+        } else {
+            state = .loading
+            isBuffering = true
+            let item: AVPlayerItem
+            if let pre = prefetched, pre.streamIndex == chapter.trackIndex {
+                item = pre.item
+                prefetched = nil
+            } else {
+                item = AVPlayerItem(url: stream.url)
+            }
+            attachItemObservers(item)
+            player.replaceCurrentItem(with: item)
+            loadedStreamIndex = chapter.trackIndex
+            pendingGlobalStart = global
+        }
+        diag("listen", "切章 《\(bookTitle)》 第\(targetChapter + 1)章 \(chapter.title)")
+        saveSnapshot(force: true)
+        updateNowPlaying()
+        maybePrefetchNextStream()
+    }
+
+    /// 多文件书：提前把下一条流的 item 建好，章末切换不等网络。
+    private func maybePrefetchNextStream() {
+        guard settings.preloadNext, wantsPlayback, prefetched == nil,
+              let chapter = currentChapter,
+              chapter.trackIndex + 1 < streams.count else { return }
+        let nextIndex = chapter.trackIndex + 1
+        let item = AVPlayerItem(url: streams[nextIndex].url)
+        item.asset.loadValuesAsynchronously(forKeys: ["playable"]) {}
+        prefetched = (nextIndex, item)
+    }
+
+    private func attachItemObservers(_ item: AVPlayerItem) {
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.initial, .new]) {
+            [weak self, weak item] _, _ in
+            DispatchQueue.main.async {
+                guard let self, let item else { return }
+                MainActor.assumeIsolated { self.itemStatusChanged(item) }
+            }
+        }
+        for token in itemTokens { NotificationCenter.default.removeObserver(token) }
+        itemTokens.removeAll()
+        let center = NotificationCenter.default
+        itemTokens.append(center.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+        ) { [weak self, weak item] _ in
+            guard let self, let item, self.player.currentItem === item else { return }
+            MainActor.assumeIsolated { self.itemDidPlayToEnd() }
+        })
+        itemTokens.append(center.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+        ) { [weak self, weak item] note in
+            guard let self, let item, self.player.currentItem === item else { return }
+            if let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error {
+                diag("listen", "播放中断 \(error.localizedDescription)")
+            }
+            MainActor.assumeIsolated { self.failMessage("音频读取中断，请重试") }
+        })
+        itemTokens.append(center.addObserver(
+            forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
+        ) { [weak self, weak item] _ in
+            guard let self, let item, self.player.currentItem === item else { return }
+            diag("listen", "播放卡住（缓冲中断）")
+        })
+    }
+
+    private func itemStatusChanged(_ item: AVPlayerItem) {
+        guard player.currentItem === item else { return }
+        switch item.status {
+        case .failed:
+            if let error = item.error {
+                diag("listen", "播放器加载失败 \(error.localizedDescription)")
+            }
+            failMessage(item.error?.localizedDescription ?? "载入音频失败")
+        case .readyToPlay:
+            if let pendingGlobalStart {
+                self.pendingGlobalStart = nil
+                let stream = streams[loadedStreamIndex ?? 0]
+                seekInternal(
+                    to: ListenChapterMath.itemTime(global: pendingGlobalStart,
+                                                   trackStartOffset: stream.startOffset),
+                    thenPlay: wantsPlayback)
+            } else if wantsPlayback {
+                activateSessionAndPlay()
+            }
+        default:
+            break
+        }
+    }
+
+    private func itemDidPlayToEnd() {
+        // 一条流播完：多文件书 = 本章结束；单文件书 = 全书结束。
+        handleChapterEnd()
+    }
+
+    // MARK: - 章末推进
+
+    private func handleChapterEnd() {
+        guard let chapter = currentChapter else { return }
+        guard chapterEndHandledFor != chapter.index else { return }
+        chapterEndHandledFor = chapter.index
+
+        if sleepPolicy.onChapterEnd() {
+            fireSleep()
+            return
+        }
+        if chapterIndex + 1 < chapters.count {
+            loadChapter(containing: chapters[chapterIndex + 1].start, autoplay: true)
+            return
+        }
+        concludeBook()
+    }
+
+    private func concludeBook() {
+        diag("listen", "全书播完 《\(bookTitle)》")
+        wantsPlayback = false
+        player.pause()
+        state = .ended
+        isPlaying = false
+        position = duration
+        statusMessage = "已听完"
+        if let bookId {
+            sink.playbackFinished(bookId: bookId, duration: duration)
+        }
+        saveSnapshot(force: true)
+        updateNowPlaying()
+    }
+
+    // MARK: - Tick
+
+    private func tick() {
+        sleepRemaining = sleepPolicy.remaining
+        sleepWaitingForEnd = sleepPolicy.waitingForEnd
+        guard let item = player.currentItem, item.status == .readyToPlay,
+              let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
+        else { return }
+        let itemSeconds = player.currentTime().seconds
+        guard itemSeconds.isFinite, itemSeconds >= 0 else { return }
+        let stream = streams[loadedStreamIndex]
+        let global = ListenChapterMath.globalTime(itemTime: itemSeconds,
+                                                  trackStartOffset: stream.startOffset)
+        position = min(global, duration > 0 ? duration : global)
+        refreshEffectiveSpeed()
+        if isPlaying, abs(Double(player.rate) - effectiveSpeed) > 0.001 {
+            player.rate = Float(effectiveSpeed)
+        }
+
+        // 章节边界：单文件书靠这里推进（流不会自己播完）；
+        // 多文件书章末与流末重合，item 播完通知也会到，靠 handled 标记防重复。
+        if let chapter = currentChapter, wantsPlayback,
+           global >= min(chapter.end, stream.endOffset) - 0.25,
+           chapterEndHandledFor != chapter.index {
+            handleChapterEnd()
+            return
+        }
+        // 手动 seek 后跨章：同步章节下标
+        let actualChapter = ListenChapterMath.chapterIndex(forGlobalTime: global, chapters: chapters)
+        if actualChapter != chapterIndex {
+            chapterIndex = actualChapter
+            chapterEndHandledFor = nil
+        }
+
+        if wantsPlayback, sleepPolicy.poll() {
+            fireSleep()
+            return
+        }
+        if isPlaying {
+            saveSnapshot()
+            if Date().timeIntervalSince(lastSinkReport) >= 15, let bookId {
+                lastSinkReport = Date()
+                sink.playbackProgress(bookId: bookId, position: position, duration: duration)
+            }
+        }
+        updateNowPlaying()
+    }
+
+    // MARK: - 音频会话（XMGO 真机行为原样带）
+
+    private func activateSessionAndPlay() {
+        guard !interrupted, player.currentItem?.status == .readyToPlay,
+              pendingGlobalStart == nil else { return }
+        do {
+            if !sessionActive {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .spokenAudio)
+                try session.setActive(true)
+                sessionActive = true
+            }
+        } catch {
+            diag("listen", "无法启用音频输出 \(error.localizedDescription)")
+            failMessage("无法启用音频输出")
+            return
+        }
+        player.playImmediately(atRate: Float(effectiveSpeed))
+    }
+
+    /// 音量条首次触摸时激活会话（冷启动暂停态下音量写入靠它）。
+    func activateSessionForVolume() {
+        guard !interrupted, !sessionActive else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setActive(true)
+            sessionActive = true
+        } catch {
+            // 静默：音量拖动不该弹错误
+        }
+    }
+
+    func deactivateSessionIfPaused() {
+        guard !wantsPlayback else { return }
+        deactivateSession()
+    }
+
+    private func deactivateSession() {
+        guard sessionActive else { return }
+        try? AVAudioSession.sharedInstance().setActive(
+            false, options: .notifyOthersOnDeactivation)
+        sessionActive = false
+    }
+
+    private func handleInterruption(_ notice: Notification) {
+        guard let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSessionInterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            interrupted = true
+            sessionActive = false
+            player.pause()
+            syncPlayState()
+        case .ended:
+            interrupted = false
+            let options = AVAudioSessionInterruptionOptions(
+                rawValue: notice.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            if options.contains(.shouldResume), wantsPlayback {
+                activateSessionAndPlay()
+            } else if !options.contains(.shouldResume) {
+                wantsPlayback = false
+            }
+            syncPlayState()
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleRouteChange(_ notice: Notification) {
+        guard let raw = notice.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable
+        else { return }
+        wantsPlayback = false
+        player.pause()
+        deactivateSession()
+        syncPlayState()
+    }
+
+    // MARK: - 辅助
+
+    private func seekInternal(to seconds: Double, thenPlay: Bool) {
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) {
+            [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                MainActor.assumeIsolated {
+                    if thenPlay, self.wantsPlayback {
+                        self.activateSessionAndPlay()
+                    }
+                }
+            }
+        }
+    }
+
+    private func syncPlayState() {
+        switch player.timeControlStatus {
+        case .playing:
+            isPlaying = true
+            isBuffering = false
+            if state == .loading || state == .paused { state = .playing }
+        case .waitingToPlayAtSpecifiedRate:
+            isBuffering = true
+            isPlaying = false
+        case .paused:
+            isPlaying = false
+            // XMGO 真机守卫：换 item 途中的瞬态 .paused 不能清掉
+            // 加载中的缓冲标记，否则播放图标会闪。
+            if state != .loading || !wantsPlayback { isBuffering = false }
+            if state == .playing || state == .loading { state = .paused }
+        @unknown default:
+            break
+        }
+        updateNowPlaying()
+    }
+
+    private func fail(_ error: Error) {
+        if let absError = error as? ABSClient.ABSError {
+            failMessage(absError.localizedDescription)
+        } else {
+            failMessage(error.localizedDescription)
+        }
+    }
+
+    private func failMessage(_ message: String) {
+        epoch += 1
+        wantsPlayback = false
+        player.pause()
+        state = .failed
+        isPlaying = false
+        isBuffering = false
+        errorMessage = message
+        updateNowPlaying()
+    }
+
+    private func refreshEffectiveSpeed() {
+        effectiveSpeed = settings.speed(forBook: bookId)
+    }
+
+    private func updateNowPlaying() {
+        nowPlaying.update(
+            bookId: bookId,
+            bookTitle: bookTitle,
+            author: author,
+            chapterTitle: currentChapter?.title ?? bookTitle,
+            coverURL: coverURL,
+            isPlaying: isPlaying,
+            rate: effectiveSpeed,
+            position: position,
+            duration: duration,
+            canNext: canNextChapter,
+            canPrevious: canPreviousChapter)
+    }
+
+    // MARK: - 快照
+
+    private func saveSnapshot(force: Bool = false) {
+        guard let bookId, let accountId, !chapters.isEmpty else { return }
+        if !force, Date().timeIntervalSince(lastSnapshotSave) < 5 { return }
+        lastSnapshotSave = Date()
+        let snapshot = ListenSnapshot(
+            accountId: accountId, bookId: bookId, bookTitle: bookTitle,
+            author: author, coverURLString: coverURL?.absoluteString,
+            chapters: chapters, chapterIndex: chapterIndex,
+            position: position, totalDuration: duration)
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: Self.snapshotKey)
+        }
+    }
+}
