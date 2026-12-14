@@ -351,10 +351,9 @@ struct ListenPlayerView: View {
     @State private var scrubPosition: Double = 0
     @State private var extractor = ListenCoverColorExtractor()
     @State private var coverScale: CGFloat = 0.74
-    @State private var bounceScale: CGFloat = 1
 
     private enum Panel: String, Identifiable {
-        case speed, sleep
+        case speed, sleep, lyrics
         var id: String { rawValue }
     }
 
@@ -365,6 +364,7 @@ struct ListenPlayerView: View {
                     switch panel {
                     case .speed: ListenSpeedPanel()
                     case .sleep: ListenSleepPanel()
+                    case .lyrics: ListenLyricsView()
                     }
                 }
                 .onAppear {
@@ -539,60 +539,41 @@ struct ListenPlayerView: View {
             .frame(width: side, height: side)
     }
 
+    /// 封面缩放只走 scaleEffect（固定尺寸图面），不动画 frame：
+    /// 改 frame 会让图片每帧重新排版采样，放大靠回弹掩盖、缩小就露出生硬
+    /// 和重影（Yuan 2026-12-14 录屏反馈）。放大用带一点回弹的弹簧，
+    /// 缩小用无回弹的平滑弹簧，两边都顺。
     private func flyingCover(zoneWidth: CGFloat, zoneHeight: CGFloat,
                              side: CGFloat) -> some View {
-        let frame = currentCoverFrame(zoneWidth: zoneWidth,
-                                      zoneHeight: zoneHeight, side: side)
-        return coverArtwork(side: frame.width)
-            .scaleEffect(showChapters ? 1 : bounceScale)
+        let thumbScale = (thumbFrame.width > 0 ? thumbFrame.width : 72) / side
+        let scale = showChapters ? thumbScale : coverScale
+        let center: CGPoint = {
+            if showChapters {
+                return thumbFrame.width > 0
+                    ? CGPoint(x: thumbFrame.midX, y: thumbFrame.midY)
+                    : CGPoint(x: 36, y: 48)
+            }
+            return bigFullFrame.width > 0
+                ? CGPoint(x: bigFullFrame.midX, y: bigFullFrame.midY)
+                : CGPoint(x: zoneWidth / 2, y: zoneHeight / 2)
+        }()
+        return coverArtwork(side: side)
+            .scaleEffect(scale)
             .shadow(color: .black.opacity(
                         showChapters ? 0 : (engine.isPlaying ? 0.34 : 0.18)),
                     radius: showChapters ? 0 : (engine.isPlaying ? 26 : 14),
                     x: 0, y: showChapters ? 0 : (engine.isPlaying ? 15 : 8))
-            .position(x: frame.midX, y: frame.midY)
+            .position(x: center.x, y: center.y)
             .animation(Self.queueMorphAnimation, value: showChapters)
-            .animation(.smooth(duration: 0.48), value: engine.isPlaying)
+            .animation(engine.isPlaying
+                       ? .spring(response: 0.42, dampingFraction: 0.78)
+                       : .spring(response: 0.45, dampingFraction: 0.9),
+                       value: engine.isPlaying)
             .allowsHitTesting(false)
             .onAppear { coverScale = engine.isPlaying ? 1 : 0.74 }
             .onChange(of: engine.isPlaying) { _, isPlaying in
                 coverScale = isPlaying ? 1 : 0.74
             }
-            .task(id: shouldBounce) { await animateBounce() }
-    }
-
-    private func currentCoverFrame(zoneWidth: CGFloat, zoneHeight: CGFloat,
-                                   side: CGFloat) -> CGRect {
-        if showChapters {
-            return thumbFrame.width > 0 ? thumbFrame
-                : CGRect(x: 0, y: 12, width: 72, height: 72)
-        }
-        let full = bigFullFrame.width > 0
-            ? bigFullFrame
-            : CGRect(x: (zoneWidth - side) / 2, y: (zoneHeight - side) / 2,
-                     width: side, height: side)
-        let inset = full.width * (1 - coverScale) / 2
-        return full.insetBy(dx: inset, dy: inset)
-    }
-
-    private var shouldBounce: Bool {
-        !showChapters && engine.isPlaying
-    }
-
-    private func animateBounce() async {
-        bounceScale = 1
-        guard shouldBounce else { return }
-        await Task.yield()
-        withAnimation(.easeOut(duration: 0.17)) {
-            bounceScale = 1.055
-        }
-        do {
-            try await Task.sleep(for: .milliseconds(170))
-        } catch {
-            return
-        }
-        withAnimation(.spring(duration: 0.42, bounce: 0.24)) {
-            bounceScale = 1
-        }
     }
 
     // MARK: 标题行
@@ -627,6 +608,16 @@ struct ListenPlayerView: View {
                 panel = .sleep
             } label: {
                 Label(sleepMenuTitle, systemImage: "timer")
+            }
+            Button {
+                engine.skip(by: -15)
+            } label: {
+                Label("后退 15 秒", systemImage: "gobackward.15")
+            }
+            Button {
+                engine.skip(by: 15)
+            } label: {
+                Label("快进 15 秒", systemImage: "goforward.15")
             }
             Button {
                 engine.skip(by: -30)
@@ -691,7 +682,7 @@ struct ListenPlayerView: View {
             Spacer()
         }
         .padding(.top, 12)
-        .padding(.bottom, 4)
+        .padding(.bottom, 8)
     }
 
     private var chapterList: some View {
@@ -705,8 +696,21 @@ struct ListenPlayerView: View {
                                 .id(chapter.index)
                         }
                     }
+                    // 底部留白：滚到底时最后一行能完全离开下方渐隐区，
+                    // 不与标题行贴在一起（Yuan 2026-12-14 反馈交汇处太挤）
+                    .padding(.bottom, 36)
                 }
                 .scrollIndicators(.hidden)
+                // 列表下缘渐隐：行在接近标题行前先淡出，不再硬切贴脸
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.86),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .top, endPoint: .bottom)
+                }
                 .onAppear {
                     proxy.scrollTo(engine.chapterIndex, anchor: .center)
                 }
@@ -774,21 +778,16 @@ struct ListenPlayerView: View {
 
     // MARK: 传输区
 
+    /// 传输区只留上一章/播放/下一章（Yuan 2026-12-14 定，照 XMGO 的
+    /// 双三角样式）；±15/±30 快进快退收进右上角「···」菜单。
     private var transportSection: some View {
         HStack(spacing: 0) {
             Spacer()
             Button {
                 engine.previousChapter()
             } label: {
-                Image(systemName: "backward.end.fill")
-                    .font(.system(size: 30))
-            }
-            Spacer()
-            Button {
-                engine.skip(by: -15)
-            } label: {
-                Image(systemName: "gobackward.15")
-                    .font(.system(size: 30))
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 34))
             }
             Spacer()
             Button {
@@ -798,17 +797,10 @@ struct ListenPlayerView: View {
             }
             Spacer()
             Button {
-                engine.skip(by: 15)
-            } label: {
-                Image(systemName: "goforward.15")
-                    .font(.system(size: 30))
-            }
-            Spacer()
-            Button {
                 engine.nextChapter()
             } label: {
-                Image(systemName: "forward.end.fill")
-                    .font(.system(size: 30))
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 34))
             }
             Spacer()
         }
@@ -851,9 +843,10 @@ struct ListenPlayerView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 0) {
-            bareIconButton(systemImage: engine.sleepRequest == nil ? "timer" : "timer.circle.fill",
-                           label: "定时关闭") {
-                panel = .sleep
+            // 左下角改字幕（歌词）入口；定时关闭在右上角「···」菜单里
+            bareIconButton(systemImage: "text.bubble",
+                           label: "字幕") {
+                panel = .lyrics
             }
             Spacer()
             ListenAirPlayRoutePicker()

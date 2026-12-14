@@ -271,6 +271,16 @@ final class ABSClient {
         try await getJSON("/api/items/\(id)", as: ABSBookDetail.self)
     }
 
+    /// 下载书文件夹里的某个文件（字幕等附属文件），按 ino 取
+    func fileData(itemId: String, ino: String) async throws -> Data {
+        try await authed { token in
+            let (data, http) = try await send(
+                makeRequest("/api/items/\(itemId)/file/\(ino)", token: token))
+            guard http.statusCode == 200 else { throw ABSError.http(http.statusCode) }
+            return data
+        }
+    }
+
     func itemsInProgress(limit: Int = 25) async throws -> [ABSBookListItem] {
         try await getJSON("/api/me/items-in-progress?limit=\(limit)",
                           as: ABSItemsInProgressResponse.self).libraryItems

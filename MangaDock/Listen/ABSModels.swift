@@ -88,6 +88,48 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
     let id: String
     let libraryId: String
     let media: Media
+    /// 书文件夹里的全部文件（含封面、字幕等附属文件），字幕靠它找
+    let libraryFiles: [LibraryFile]
+
+    enum CodingKeys: String, CodingKey {
+        case id, libraryId, media, libraryFiles
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        libraryId = try c.decodeIfPresent(String.self, forKey: .libraryId) ?? ""
+        media = try c.decode(Media.self, forKey: .media)
+        libraryFiles = try c.decodeIfPresent([LibraryFile].self, forKey: .libraryFiles) ?? []
+    }
+
+    struct LibraryFile: Decodable, Hashable {
+        let ino: String
+        let filename: String
+        let ext: String
+        let isSupplementary: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case ino, metadata, isSupplementary
+        }
+
+        enum MetadataKeys: String, CodingKey {
+            case filename, ext
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ino = try c.decodeIfPresent(String.self, forKey: .ino) ?? ""
+            isSupplementary = try c.decodeIfPresent(Bool.self, forKey: .isSupplementary) ?? false
+            if let meta = try? c.nestedContainer(keyedBy: MetadataKeys.self, forKey: .metadata) {
+                filename = try meta.decodeIfPresent(String.self, forKey: .filename) ?? ""
+                ext = try meta.decodeIfPresent(String.self, forKey: .ext) ?? ""
+            } else {
+                filename = ""
+                ext = ""
+            }
+        }
+    }
 
     struct Media: Decodable, Hashable {
         let metadata: Metadata
@@ -186,8 +228,16 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
         let duration: Double?
         let mimeType: String?
         let codec: String?
+        /// 文件名（字幕按同名匹配用）
+        let filename: String
+        /// 音频标签里内嵌的歌词/字幕文本（有才有，作字幕兜底来源）
+        let embeddedLyrics: String?
 
-        enum CodingKeys: String, CodingKey { case index, ino, duration, mimeType, codec }
+        enum CodingKeys: String, CodingKey {
+            case index, ino, duration, mimeType, codec, metadata, metaTags
+        }
+
+        enum MetadataKeys: String, CodingKey { case filename }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -196,6 +246,15 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
             duration = try c.decodeIfPresent(Double.self, forKey: .duration)
             mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
             codec = try c.decodeIfPresent(String.self, forKey: .codec)
+            if let meta = try? c.nestedContainer(keyedBy: MetadataKeys.self, forKey: .metadata) {
+                filename = try meta.decodeIfPresent(String.self, forKey: .filename) ?? ""
+            } else {
+                filename = ""
+            }
+            let tags = (try? c.decodeIfPresent([String: String].self, forKey: .metaTags)) ?? nil
+            embeddedLyrics = tags?.first {
+                $0.key.lowercased().contains("lyric") && !$0.value.isEmpty
+            }?.value
         }
     }
 

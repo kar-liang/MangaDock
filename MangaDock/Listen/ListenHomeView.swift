@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// 听书 Tab：继续收听 + 书库 → 书列表 → 书详情。
-/// 数据全部来自当前 ABS 账号；账号管理在资源库（Batch 4），这里只读。
+/// 听书 Tab：继续收听 + 当前书库的书单（默认直达书单，不再先点书库，
+/// Yuan 2026-12-14 定）→ 书详情。多书库时顶部可切换，记住上次用的书库。
+/// 数据全部来自当前 ABS 账号；账号管理在资源库，这里只读。
 
 @MainActor
 final class ListenLibraryStore: ObservableObject {
@@ -60,6 +61,18 @@ struct ListenHomeView: View {
 
     @StateObject private var store = ListenLibraryStore()
     @Environment(ListenPlayerEngine.self) private var engine
+    @State private var selectedLibraryId: String?
+    @State private var query = ""
+    @State private var refreshToken = 0
+
+    /// 当前书库：上次用的优先，没有就第一个
+    private var selectedLibrary: ABSLibrary? {
+        store.libraries.first { $0.id == selectedLibraryId } ?? store.libraries.first
+    }
+
+    private func lastLibraryKey(accountId: String) -> String {
+        "mangadock.abs.lastLibrary.\(accountId)"
+    }
 
     var body: some View {
         NavigationStack {
@@ -123,10 +136,10 @@ struct ListenHomeView: View {
                         .foregroundStyle(.orange)
                         .padding(.horizontal)
                 }
-                if !store.inProgress.isEmpty {
+                if query.isEmpty && !store.inProgress.isEmpty {
                     continueSection(account: account)
                 }
-                librariesSection(account: account)
+                booksSection(account: account)
                 if store.isLoading && store.libraries.isEmpty {
                     HStack {
                         Spacer()
@@ -138,12 +151,65 @@ struct ListenHomeView: View {
             }
             .padding(.vertical)
         }
+        .searchable(text: $query, prompt: "搜索书名/作者")
         .refreshable {
             await store.load(account: account, force: true)
+            refreshToken += 1
         }
         .task(id: account.id) {
+            query = ""
+            selectedLibraryId = UserDefaults.standard
+                .string(forKey: lastLibraryKey(accountId: account.id))
             await store.load(account: account)
         }
+    }
+
+    /// 书单区：默认直达当前书库的书，不再多点一步进书库
+    @ViewBuilder
+    private func booksSection(account: ABSAccountStore.Account) -> some View {
+        if let library = selectedLibrary {
+            VStack(alignment: .leading, spacing: 12) {
+                libraryHeader(library: library, account: account)
+                ListenBookGridSection(library: library, account: account,
+                                      query: $query, refreshToken: refreshToken,
+                                      onOpenPlayer: onOpenPlayer)
+            }
+        } else if !store.isLoading {
+            Text("这个账号下没有有声书书库。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal)
+        }
+    }
+
+    private func libraryHeader(library: ABSLibrary,
+                               account: ABSAccountStore.Account) -> some View {
+        HStack(spacing: 8) {
+            Text(library.name)
+                .font(.title3.weight(.semibold))
+            if store.libraries.count > 1 {
+                Menu {
+                    ForEach(store.libraries) { candidate in
+                        Button {
+                            selectedLibraryId = candidate.id
+                            UserDefaults.standard.set(
+                                candidate.id,
+                                forKey: lastLibraryKey(accountId: account.id))
+                        } label: {
+                            Label(candidate.name,
+                                  systemImage: candidate.id == library.id
+                                      ? "checkmark" : "books.vertical")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+        }
+        .padding(.horizontal)
     }
 
     private func continueSection(account: ABSAccountStore.Account) -> some View {
@@ -189,42 +255,6 @@ struct ListenHomeView: View {
         }
     }
 
-    private func librariesSection(account: ABSAccountStore.Account) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("书库")
-                .font(.title3.weight(.semibold))
-                .padding(.horizontal)
-            if store.libraries.isEmpty && !store.isLoading {
-                Text("这个账号下没有有声书书库。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal)
-            }
-            ForEach(store.libraries) { library in
-                NavigationLink {
-                    ListenBookListView(library: library, account: account,
-                                       onOpenPlayer: onOpenPlayer)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "books.vertical.fill")
-                            .foregroundStyle(.secondary)
-                        Text(library.name)
-                            .font(.body)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                Divider().padding(.leading)
-            }
-        }
-    }
-
     private func coverURL(account: ABSAccountStore.Account,
                           item: ABSBookListItem) -> URL? {
         guard item.hasCover else { return nil }
@@ -232,11 +262,15 @@ struct ListenHomeView: View {
     }
 }
 
-// MARK: - 书列表（分页 + 搜索）
+// MARK: - 书单网格（分页 + 搜索，嵌在听书首页）
 
-struct ListenBookListView: View {
+/// 当前书库的书单：网格分页浏览 + 搜索。嵌在首页滚动区里，
+/// 不再是单独一页（默认直达书单，少点一步）。
+struct ListenBookGridSection: View {
     let library: ABSLibrary
     let account: ABSAccountStore.Account
+    @Binding var query: String
+    var refreshToken: Int
     var onOpenPlayer: () -> Void
 
     @State private var items: [ABSBookListItem] = []
@@ -244,9 +278,9 @@ struct ListenBookListView: View {
     @State private var page = 0
     @State private var isLoading = false
     @State private var errorMessage: String?
-    @State private var query = ""
     @State private var searchResults: [ABSBookDetail]?
     @State private var searchTask: Task<Void, Never>?
+    @State private var loadedLibraryId: String?
 
     private let pageSize = 50
 
@@ -258,24 +292,31 @@ struct ListenBookListView: View {
                 browseGrid
             }
         }
-        .navigationTitle(library.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "搜索书名/作者")
         .onChange(of: query) { _, newValue in
             scheduleSearch(newValue)
         }
-        .task {
-            await loadFirstPage()
+        .onChange(of: library.id) { _, _ in
+            // 切书库后搜索结果也要跟着换库重搜
+            scheduleSearch(query)
+        }
+        .task(id: "\(library.id)-\(refreshToken)") {
+            if loadedLibraryId != library.id {
+                items = []
+                total = 0
+                loadedLibraryId = library.id
+            }
+            await loadFirstPage(force: true)
         }
     }
 
     private var browseGrid: some View {
-        ScrollView {
+        VStack(alignment: .leading, spacing: 0) {
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.orange)
-                    .padding()
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 16)],
                       spacing: 18) {
@@ -294,13 +335,15 @@ struct ListenBookListView: View {
                     }
                 }
             }
-            .padding()
+            .padding(.horizontal)
             if isLoading {
-                ProgressView().padding()
+                HStack {
+                    Spacer()
+                    ProgressView()
+                    Spacer()
+                }
+                .padding()
             }
-        }
-        .refreshable {
-            await loadFirstPage(force: true)
         }
     }
 
@@ -324,33 +367,41 @@ struct ListenBookListView: View {
     }
 
     private func searchList(_ results: [ABSBookDetail]) -> some View {
-        List(results) { book in
-            NavigationLink {
-                ListenBookDetailView(bookId: book.id, account: account,
-                                     preloaded: book, onOpenPlayer: onOpenPlayer)
-            } label: {
-                HStack(spacing: 12) {
-                    ListenCoverImage(accountId: account.id, bookId: book.id,
-                                     url: book.hasCover
-                                         ? ABSAccountStore.shared.client(for: account)?.coverURL(itemId: book.id)
-                                         : nil)
-                        .frame(width: 48, height: 48)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(book.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                        if !book.authorText.isEmpty {
-                            Text(book.authorText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-        }
-        .overlay {
+        LazyVStack(alignment: .leading, spacing: 0) {
             if results.isEmpty {
                 Text("没有搜到")
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 24)
+            }
+            ForEach(results) { book in
+                NavigationLink {
+                    ListenBookDetailView(bookId: book.id, account: account,
+                                         preloaded: book, onOpenPlayer: onOpenPlayer)
+                } label: {
+                    HStack(spacing: 12) {
+                        ListenCoverImage(accountId: account.id, bookId: book.id,
+                                         url: book.hasCover
+                                             ? ABSAccountStore.shared.client(for: account)?.coverURL(itemId: book.id)
+                                             : nil)
+                            .frame(width: 48, height: 48)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(book.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                            if !book.authorText.isEmpty {
+                                Text(book.authorText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Divider().padding(.leading, 76)
             }
         }
     }

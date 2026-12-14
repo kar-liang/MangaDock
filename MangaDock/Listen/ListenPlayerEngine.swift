@@ -109,6 +109,13 @@ final class ListenPlayerEngine {
         return max(0, position - chapter.start)
     }
     var chapterDuration: TimeInterval { currentChapter?.duration ?? 0 }
+    /// 当前章所在的音频流下标与该流在整本时间轴上的起点（字幕匹配/换算用）
+    var currentTrackIndex: Int { currentChapter?.trackIndex ?? 0 }
+    var currentTrackStartOffset: Double {
+        streams.indices.contains(currentTrackIndex)
+            ? streams[currentTrackIndex].startOffset : 0
+    }
+    var trackCount: Int { streams.count }
     var canNextChapter: Bool { chapterIndex + 1 < chapters.count }
     var canPreviousChapter: Bool { chapterIndex > 0 || chapterPosition > 3 }
 
