@@ -1,0 +1,152 @@
+# Codemagic backup CI for MangaDock (2026-12-14).
+#
+# Purpose: fallback build path when GitHub-hosted macOS runners
+# are capacity-starved (run #30/#31 on 2026-12-14 sat queued
+# 45+ minutes without a runner). Manual trigger only — no
+# `triggering:` section, so pushes never start Codemagic builds;
+# start one from the Codemagic UI (Start new build -> branch
+# main -> workflow "MangaDock IPA (backup)").
+#
+# Mirrors .github/workflows/build-ipa.yml step for step:
+# XcodeGen, unit tests on a simulator, unsigned Release build,
+# Payload zip, GitHub release v<version> with notes from
+# CHANGELOG.md's newest section. Version and build number come
+# from project.yml, same as the GitHub workflow.
+#
+# Publishing: the "github" variable group (Secret) holds
+# GITHUB_TOKEN — a fine-grained PAT with Contents: write on
+# kar-liang/MangaDock. With it, the last step creates (or
+# reuses) the GitHub release and uploads MangaDock.ipa,
+# identical to the GitHub workflow. Without the token the IPA
+# stays as a Codemagic artifact for manual relay.
+
+workflows:
+  mangadock-ipa-backup:
+    name: MangaDock IPA (backup)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 26.3
+      groups:
+        - github
+      vars:
+        GH_REPO: kar-liang/MangaDock
+    scripts:
+      - name: Show toolchain
+        script: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        script: brew install xcodegen
+
+      - name: Generate Xcode project
+        script: xcodegen generate
+
+      - name: Run unit tests
+        script: |
+          set -o pipefail
+          SIM_ID=$(xcrun simctl list devices available | grep -E "iPhone" | head -1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          echo "Simulator: $SIM_ID"
+          xcodebuild test \
+            -project MangaDock.xcodeproj \
+            -scheme MangaDock \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-test \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            2>&1 | tee test.log
+
+      - name: Build (unsigned)
+        script: |
+          set -o pipefail
+          xcodebuild \
+            -project MangaDock.xcodeproj \
+            -scheme MangaDock \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee build.log
+
+      - name: Package IPA
+        script: |
+          APP_PATH="build/Build/Products/Release-iphoneos/MangaDock.app"
+          ls -la "$APP_PATH"
+          rm -rf Payload MangaDock.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry MangaDock.ipa Payload
+          ls -lh MangaDock.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist"
+
+      - name: Publish GitHub release
+        script: |
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "GITHUB_TOKEN not set; skipping GitHub release publish."
+            echo "MangaDock.ipa remains available as a Codemagic artifact."
+            exit 0
+          fi
+          VERSION=$(grep 'MARKETING_VERSION' project.yml | head -1 | awk -F'"' '{print $2}')
+          TAG="v$VERSION"
+          {
+            awk '/^## /{n++} n==1{print} n==2{exit}' CHANGELOG.md
+            echo ""
+            echo "---"
+            echo ""
+            echo "**安装**：下载 \`MangaDock.ipa\`，用 SideStore / AltStore / LiveContainer 侧载。要求 iOS 18+。"
+            echo ""
+            echo "\`\`\`"
+            echo "版本 $VERSION · 构建号见包内 Info.plist"
+            echo "\`\`\`"
+          } > notes.md
+          API="https://api.github.com/repos/$GH_REPO"
+          AUTH="Authorization: Bearer $GITHUB_TOKEN"
+          # Create the release, or reuse it if the GitHub workflow
+          # already published this tag.
+          RELEASE_JSON=$(curl -s "$API/releases/tags/$TAG" -H "$AUTH" -H "Accept: application/vnd.github+json")
+          RELEASE_ID=$(echo "$RELEASE_JSON" | sed -n 's/.*"id": *\([0-9][0-9]*\).*/\1/p' | head -1)
+          python3 - "$TAG" "$VERSION" <<'PYEOF'
+          import json, sys
+          tag, version = sys.argv[1], sys.argv[2]
+          body = open("notes.md", encoding="utf-8").read()
+          payload = {"tag_name": tag, "name": f"MangaDock {version}",
+                     "body": body, "target_commitish": "main"}
+          open("release-payload.json", "w", encoding="utf-8").write(json.dumps(payload))
+          PYEOF
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_JSON=$(curl -s -X POST "$API/releases" \
+              -H "$AUTH" -H "Accept: application/vnd.github+json" \
+              --data @release-payload.json)
+            RELEASE_ID=$(echo "$RELEASE_JSON" | sed -n 's/.*"id": *\([0-9][0-9]*\).*/\1/p' | head -1)
+            if [ -z "$RELEASE_ID" ]; then
+              echo "Release creation failed:"
+              echo "$RELEASE_JSON"
+              exit 1
+            fi
+          else
+            curl -s -X PATCH "$API/releases/$RELEASE_ID" \
+              -H "$AUTH" -H "Accept: application/vnd.github+json" \
+              --data @release-payload.json > /dev/null
+            # Drop any existing MangaDock.ipa asset so the upload replaces it.
+            ASSETS_JSON=$(curl -s "$API/releases/$RELEASE_ID/assets" -H "$AUTH" -H "Accept: application/vnd.github+json")
+            OLD_ASSET_ID=$(echo "$ASSETS_JSON" | python3 -c "import json,sys; a=[x['id'] for x in json.load(sys.stdin) if x['name']=='MangaDock.ipa']; print(a[0] if a else '')")
+            if [ -n "$OLD_ASSET_ID" ]; then
+              curl -s -X DELETE "$API/releases/assets/$OLD_ASSET_ID" -H "$AUTH"
+            fi
+          fi
+          UPLOAD_URL=$(curl -s "$API/releases/$RELEASE_ID" -H "$AUTH" -H "Accept: application/vnd.github+json" | sed -n 's/.*"upload_url": *"\([^"]*\)".*/\1/p' | sed 's/{.*//')
+          curl -s -X POST "$UPLOAD_URL?name=MangaDock.ipa" \
+            -H "$AUTH" -H "Content-Type: application/octet-stream" \
+            --data-binary @MangaDock.ipa | head -c 400
+          echo
+          echo "Published https://github.com/$GH_REPO/releases/tag/$TAG"
+
+    artifacts:
+      - MangaDock.ipa
+      - build.log
+      - test.log
