@@ -284,7 +284,7 @@ final class ABSClient {
         "audio/flac", "audio/ogg", "audio/wav", "audio/x-wav",
     ]
 
-    func play(itemId: String, deviceId: String) async throws -> ABSPlaySession {
+    func play(itemId: String, deviceId: String, forceTranscode: Bool = false) async throws -> ABSPlaySession {
         try await postJSON("/api/items/\(itemId)/play", body: [
             "deviceInfo": [
                 "deviceId": deviceId,
@@ -292,10 +292,17 @@ final class ABSClient {
                 "clientVersion": Updater.currentVersion,
             ],
             "forceDirectPlay": false,
-            "forceTranscode": false,
+            "forceTranscode": forceTranscode,
             "supportedMimeTypes": Self.supportedMimeTypes,
             "mediaPlayer": "AVPlayer",
         ], as: ABSPlaySession.self)
+    }
+
+    /// 流 URL 里 token 的形态（只报种类和长度，日志脱敏用，绝不记值）
+    var streamTokenDescription: String {
+        if let legacyToken { return "legacy(\(legacyToken.count))" }
+        if let accessToken { return "jwt(\(accessToken.count))" }
+        return "无"
     }
 
     /// 15 秒心跳。session 被顶掉/服务器重启后 sync 返回 404 →

@@ -15,6 +15,46 @@ enum ListenPlayerState: Equatable {
     case idle, loading, playing, paused, ended, failed
 }
 
+/// 播放失败的诊断纯逻辑（抽出来给测试钉死）：日志脱敏 + 404 识别。
+/// 背景（2026-12-14 真机）：直链流被服务器/代理回 404 时 AVPlayer 只给
+/// 一句英文「The requested URL was not found」，没有状态码和地址形态
+/// 根本分不清是文件本体读不到还是代理拦路径。
+enum ListenFailureDiagnostics {
+    /// URL 脱敏：scheme://host[:port]/path，查询参数只留名字，
+    /// token 只报长度。路径里的 UUID/ino 是定位问题必需的，保留。
+    static func sanitized(_ url: URL) -> String {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return "(无法解析的 URL)"
+        }
+        var text = "\(components.scheme ?? "?")://\(components.host ?? "?")"
+        if let port = components.port { text += ":\(port)" }
+        text += components.path
+        let params = (components.queryItems ?? []).map { item in
+            item.name == "token" ? "token=<\(item.value?.count ?? 0)>" : item.name
+        }
+        if !params.isEmpty { text += "?" + params.joined(separator: "&") }
+        return text
+    }
+
+    /// 是不是「地址不存在」类失败（直链 404 时值得转码重试一次）
+    static func isNotFound(statusCode: Int?, errorDomain: String, errorCode: Int,
+                           description: String) -> Bool {
+        if statusCode == 404 { return true }
+        if errorDomain == NSURLErrorDomain, errorCode == NSURLErrorFileDoesNotExist { return true }
+        return description.lowercased().contains("not found")
+    }
+
+    /// 给用户看的中文失败文案（细节进日志，不把 AVFoundation 英文原样抛出去）
+    static func userMessage(notFound: Bool, transcoded: Bool) -> String {
+        if notFound {
+            return transcoded
+                ? "服务器找不到这本书的音频文件（404），转码也失败。请先在 ABS 网页端确认这本书能播；网页端也不能播，多半是服务器文件挂载或权限问题"
+                : "音频地址失效（404），请重试"
+        }
+        return "载入音频失败，请重试"
+    }
+}
+
 /// 冷启动恢复快照（本地只为迷你条/播放页先有内容，进度以服务器为准）。
 struct ListenSnapshot: Codable {
     var accountId: String
@@ -89,6 +129,8 @@ final class ListenPlayerEngine {
     @ObservationIgnored private var prefetched: (streamIndex: Int, item: AVPlayerItem)?
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var wantsPlayback = false
+    /// 直链 404 时已自动转码重试过（每本书只重试一次，防死循环）
+    @ObservationIgnored private var transcodeRetried = false
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored private var sessionActive = false
     @ObservationIgnored private var needsLoad = false
@@ -184,8 +226,10 @@ final class ListenPlayerEngine {
     /// 打开一本书并播放。startChapter 指定时从该章开头播（忽略断点）；
     /// 否则按服务器断点续播。
     func play(book: ABSBookDetail, account: ABSAccountStore.Account,
-              startChapter: Int? = nil, resumeOverride: Double? = nil) {
+              startChapter: Int? = nil, resumeOverride: Double? = nil,
+              forceTranscode: Bool = false) {
         endCurrentBook()
+        if !forceTranscode { transcodeRetried = false }
         epoch += 1
         let myEpoch = epoch
         bookId = book.id
@@ -217,7 +261,8 @@ final class ListenPlayerEngine {
             guard let self else { return }
             do {
                 let session = try await client.play(itemId: book.id,
-                                                    deviceId: self.accountStore.deviceId)
+                                                    deviceId: self.accountStore.deviceId,
+                                                    forceTranscode: forceTranscode)
                 guard self.epoch == myEpoch, self.bookId == book.id else { return }
                 let serverProgress = try? await client.progress(itemId: book.id)
                 guard self.epoch == myEpoch, self.bookId == book.id else { return }
@@ -239,7 +284,7 @@ final class ListenPlayerEngine {
                     tracks: session.audioTracks,
                     totalDuration: self.duration,
                     bookTitle: book.title)
-                diag("listen", "会话建立 《\(book.title)》 章节 \(self.chapters.count) 流 \(self.streams.count)\(session.isTranscoded ? "（转码）" : "")")
+                diag("listen", "会话建立 《\(book.title)》 章节 \(self.chapters.count) 流 \(self.streams.count)\(session.isTranscoded ? "（转码）" : "（直链）") playMethod=\(session.playMethod) 首流 \(self.streams.first.map { ListenFailureDiagnostics.sanitized($0.url) } ?? "无") token=\(client.streamTokenDescription)")
 
                 let start: Double
                 if let startChapter, self.chapters.indices.contains(startChapter) {
@@ -544,10 +589,8 @@ final class ListenPlayerEngine {
             forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
         ) { [weak self, weak item] note in
             guard let self, let item, self.player.currentItem === item else { return }
-            if let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error {
-                diag("listen", "播放中断 \(error.localizedDescription)")
-            }
-            MainActor.assumeIsolated { self.failMessage("音频读取中断，请重试") }
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            MainActor.assumeIsolated { self.handlePlaybackFailure(item: item, error: error, interrupted: true) }
         })
         itemTokens.append(center.addObserver(
             forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
@@ -561,10 +604,7 @@ final class ListenPlayerEngine {
         guard player.currentItem === item else { return }
         switch item.status {
         case .failed:
-            if let error = item.error {
-                diag("listen", "播放器加载失败 \(error.localizedDescription)")
-            }
-            failMessage(item.error?.localizedDescription ?? "载入音频失败")
+            handlePlaybackFailure(item: item, error: item.error, interrupted: false)
         case .readyToPlay:
             if let pendingGlobalStart {
                 self.pendingGlobalStart = nil
@@ -584,6 +624,67 @@ final class ListenPlayerEngine {
     private func itemDidPlayToEnd() {
         // 一条流播完：多文件书 = 本章结束；单文件书 = 全书结束。
         handleChapterEnd()
+    }
+
+    /// 播放失败统一处理：先把诊断细节记进日志（HTTP 状态码、脱敏地址、
+    /// 直链/转码、token 形态），直链 404 时自动转码重试一次，
+    /// 最后才给用户中文文案。
+    private func handlePlaybackFailure(item: AVPlayerItem, error: Error?, interrupted: Bool) {
+        let nsError = error as NSError?
+        let event = item.errorLog()?.events.last
+        let statusCode = event.flatMap { $0.errorStatusCode != 0 ? $0.errorStatusCode : nil }
+        let notFound = ListenFailureDiagnostics.isNotFound(
+            statusCode: statusCode,
+            errorDomain: nsError?.domain ?? "",
+            errorCode: nsError?.code ?? 0,
+            description: error?.localizedDescription ?? "")
+        let streamText = loadedStreamIndex.map { "流\($0 + 1)/\(streams.count)" } ?? "无流"
+        let uriText = event?.uri.flatMap(URL.init(string:)).map(ListenFailureDiagnostics.sanitized)
+            ?? loadedStreamIndex.flatMap { streams.indices.contains($0) ? ListenFailureDiagnostics.sanitized(streams[$0].url) : nil }
+            ?? "无"
+        diag("listen", "\(interrupted ? "播放中断" : "播放器加载失败") 《\(bookTitle)》 \(streamText) \(isTranscoded ? "转码" : "直链") HTTP=\(statusCode.map(String.init) ?? "-") 域=\(nsError?.domain ?? "-") 码=\(nsError?.code ?? 0) \(event?.errorComment ?? "") 地址=\(uriText) token=\(client?.streamTokenDescription ?? "-") 位置=\(Int(position))s")
+
+        // 直链 404：可能是代理拦 /file/ 路径，换 HLS 转码路径再试一次；
+        // 若是文件本体读不到，转码同样会 404，日志能区分
+        if notFound, !isTranscoded, !transcodeRetried {
+            transcodeRetried = true
+            statusMessage = "直链地址失效，正在尝试转码播放…"
+            diag("listen", "直链 404，自动转码重试 《\(bookTitle)》")
+            rebuildWithTranscode()
+            return
+        }
+        if interrupted, !notFound {
+            failMessage("音频读取中断，请重试")
+        } else {
+            failMessage(ListenFailureDiagnostics.userMessage(notFound: notFound, transcoded: isTranscoded))
+        }
+    }
+
+    /// 关掉当前 session，用 forceTranscode 重建并回到失败位置继续播。
+    private func rebuildWithTranscode() {
+        guard let bookId, let accountId,
+              let account = accountStore.accounts.first(where: { $0.id == accountId })
+        else {
+            failMessage(ListenFailureDiagnostics.userMessage(notFound: true, transcoded: false))
+            return
+        }
+        let resumeAt = position
+        state = .loading
+        isBuffering = true
+        Task { [weak self] in
+            guard let self, let client = self.accountStore.client(for: account) else { return }
+            do {
+                let detail = try await client.item(id: bookId)
+                guard self.bookId == bookId else { return }
+                self.play(book: detail, account: account,
+                          resumeOverride: resumeAt > 0 ? resumeAt : nil,
+                          forceTranscode: true)
+            } catch {
+                guard self.bookId == bookId else { return }
+                diag("listen", "转码重试开书失败 \(error.localizedDescription)")
+                self.failMessage(ListenFailureDiagnostics.userMessage(notFound: true, transcoded: true))
+            }
+        }
     }
 
     // MARK: - 章末推进
