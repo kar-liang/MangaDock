@@ -9,6 +9,29 @@ import SwiftUI
 /// 决定去掉，听书场景加回来）。布局数值、封面呼吸、队列形变、
 /// 音量条真机修复全部保留 XMGO 的实现。
 
+/// 液态玻璃的可用性兜底：MangaDock 部署目标 iOS 18，glassEffect 是
+/// iOS 26 的 API，老系统退回 ultraThinMaterial（和 Components.swift
+/// 的 glassPanel 同一口径）。
+extension View {
+    @ViewBuilder
+    func listenGlassDisc() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            self.background(.ultraThinMaterial, in: Circle())
+        }
+    }
+
+    @ViewBuilder
+    func listenGlassCapsule() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: Capsule())
+        } else {
+            self.background(.ultraThinMaterial, in: Capsule())
+        }
+    }
+}
+
 func formatListenTime(_ seconds: TimeInterval) -> String {
     guard seconds.isFinite, seconds >= 0 else { return "0:00" }
     let total = Int(seconds.rounded())
@@ -620,7 +643,7 @@ struct ListenPlayerView: View {
                 .font(.body.weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: 36, height: 36)
-                .glassEffect(.regular.interactive(), in: Circle())
+                .listenGlassDisc()
         }
     }
 
@@ -969,7 +992,7 @@ private struct ListenProgressSectionView: View {
             .foregroundStyle(.white.opacity(0.88))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .glassEffect(.regular, in: Capsule())
+            .listenGlassCapsule()
         }
     }
 }

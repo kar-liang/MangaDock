@@ -67,13 +67,10 @@ struct RootTabView: View {
                 }
             }
         }
-        .tabViewBottomAccessory {
-            // 迷你条内部按 hasBook 显隐（XMGO 同款挂法）
-            ListenMiniPlayerView(
-                onOpen: { showPlayer = true },
-                artworkTransitionID: Self.artworkTransitionID,
-                artworkTransitionNamespace: playerNamespace)
-        }
+        .modifier(ListenAccessoryModifier(
+            showPlayer: $showPlayer,
+            artworkTransitionID: Self.artworkTransitionID,
+            namespace: playerNamespace))
         .fullScreenCover(isPresented: $showPlayer) {
             ListenPlayerView(
                 artworkTransitionID: Self.artworkTransitionID,
@@ -94,5 +91,42 @@ struct RootTabView: View {
         if !visibleTabs.contains(selection) {
             selection = visibleTabs.first ?? .settings
         }
+    }
+}
+
+/// 迷你播放条挂载：iOS 26 用系统 tabViewBottomAccessory（液态玻璃
+/// 底栏配件），老系统退回 safeAreaInset 胶囊。部署目标 iOS 18，
+/// tabViewBottomAccessory 是 iOS 26 API，必须分开写。
+private struct ListenAccessoryModifier: ViewModifier {
+    @Binding var showPlayer: Bool
+    let artworkTransitionID: String
+    let namespace: Namespace.ID
+    @Environment(ListenPlayerEngine.self) private var listenEngine
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.tabViewBottomAccessory {
+                miniPlayer
+            }
+        } else {
+            content.safeAreaInset(edge: .bottom) {
+                if listenEngine.hasBook {
+                    miniPlayer
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 4)
+                }
+            }
+        }
+    }
+
+    private var miniPlayer: some View {
+        ListenMiniPlayerView(
+            onOpen: { showPlayer = true },
+            artworkTransitionID: artworkTransitionID,
+            artworkTransitionNamespace: namespace)
     }
 }

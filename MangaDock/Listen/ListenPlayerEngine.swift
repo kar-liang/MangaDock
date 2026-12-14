@@ -714,7 +714,7 @@ final class ListenPlayerEngine {
 
     private func handleInterruption(_ notice: Notification) {
         guard let raw = notice.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSessionInterruptionType(rawValue: raw) else { return }
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
             interrupted = true
@@ -723,7 +723,7 @@ final class ListenPlayerEngine {
             syncPlayState()
         case .ended:
             interrupted = false
-            let options = AVAudioSessionInterruptionOptions(
+            let options = AVAudioSession.InterruptionOptions(
                 rawValue: notice.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
             if options.contains(.shouldResume), wantsPlayback {
                 activateSessionAndPlay()
