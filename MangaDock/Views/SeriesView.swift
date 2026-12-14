@@ -11,6 +11,8 @@ struct SeriesView: View {
     @ObservedObject private var downloads = DownloadStore.shared
     @ObservedObject private var reads = ReadStateStore.shared
     @State private var descending = false
+    /// 这次进来时攒的新话数（reload 时算好，角标清零前的值），给顶部横幅用。
+    @State private var newChaptersThisVisit = 0
 
     // Bangumi 元数据：章节列表上方的卡片
     @State private var bangumi: BangumiSubject?
@@ -98,6 +100,17 @@ struct SeriesView: View {
                 bangumiSection
                 charactersSection
                 downloadStatusSection
+
+                if newChaptersThisVisit > 0 {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .foregroundColor(.orange)
+                            Text("有 \(newChaptersThisVisit) 话新更新")
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }
+                }
 
                 if let resume = resumeItem {
                     Section {
@@ -486,6 +499,17 @@ struct SeriesView: View {
 
     private func reload() async {
         await loader.load(url: folder.requestURL, client: store.client(for: folder.requestURL))
+
+        // 新话角标：先记下这次进来时攒了几话新更新（给顶部横幅用），
+        // 再把「已看」对齐到当前章节数，书架封面上的角标随之清零。
+        // 加载失败又没缓存时不记 —— 那个章节数不对，记了会把角标误清。
+        if loader.errorMessage == nil {
+            newChaptersThisVisit = SeriesUpdateStore.shared.newCount(for: folder.url)
+            SeriesUpdateStore.shared.recordObserved(
+                series: folder.url,
+                chapterCount: SeriesUpdateStore.chapterCount(of: loader.items),
+                markSeen: true)
+        }
     }
 }
 

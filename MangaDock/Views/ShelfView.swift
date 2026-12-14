@@ -6,13 +6,41 @@ struct ShelfView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var shelf = ShelfStore.shared
     @ObservedObject private var webComics = WebComicStore.shared
+    @ObservedObject private var updates = SeriesUpdateStore.shared
 
     @State private var showAddWebComic = false
     @State private var reading: WebComicSource?
     @State private var showingChapters: WebComicSource?
+    @State private var query = ""
 
     private var isTotallyEmpty: Bool {
         shelf.entries.isEmpty && webComics.sources.isEmpty
+    }
+
+    // MARK: - 搜索
+
+    private var isSearching: Bool {
+        !query.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private func matches(_ text: String) -> Bool {
+        text.localizedCaseInsensitiveContains(query.trimmingCharacters(in: .whitespaces))
+    }
+
+    private var filteredSources: [WebComicSource] {
+        guard isSearching else { return webComics.sources }
+        return webComics.sources.filter { matches($0.title) }
+    }
+
+    private var filteredEntries: [ShelfEntry] {
+        guard isSearching else { return shelf.entries }
+        return shelf.entries.filter { entry in
+            matches(entry.name) || (entry.item.map { matches($0.displayName) } ?? false)
+        }
+    }
+
+    private var hasNoSearchResults: Bool {
+        isSearching && filteredSources.isEmpty && filteredEntries.isEmpty
     }
 
     var body: some View {
@@ -20,11 +48,21 @@ struct ShelfView: View {
             Group {
                 if isTotallyEmpty {
                     emptyState
+                } else if hasNoSearchResults {
+                    noSearchResults
                 } else {
                     gridContent
                 }
             }
             .navigationTitle("书架")
+            .searchable(text: $query, prompt: "搜书名")
+            .task {
+                // 进书架顺手查一遍新话（10 分钟内查过就跳过）。
+                // 下拉刷新是强制查，见 gridContent 的 refreshable。
+                await updates.checkIfStale(entries: shelf.entries) { url in
+                    store.client(for: url)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     NavigationLink(value: NavTarget.privateShelf) {
@@ -84,18 +122,40 @@ struct ShelfView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var noSearchResults: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 34, weight: .light))
+                .foregroundColor(.secondary)
+            Text("书架里没有「\(query)」")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     // MARK: - Grid
 
     private var gridContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !webComics.sources.isEmpty {
+                if updates.isChecking {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在检查更新…")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 4)
+                }
+
+                if !filteredSources.isEmpty {
                     Text("在线漫画")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 4)
 
                     LazyVGrid(columns: LibraryGrid.columns, spacing: 16) {
-                        ForEach(webComics.sources) { source in
+                        ForEach(filteredSources) { source in
                             Button {
                                 open(source)
                             } label: {
@@ -113,8 +173,8 @@ struct ShelfView: View {
                     }
                 }
 
-                if !shelf.entries.isEmpty {
-                    if !webComics.sources.isEmpty {
+                if !filteredEntries.isEmpty {
+                    if !filteredSources.isEmpty {
                         Text("WebDAV")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 4)
@@ -122,10 +182,11 @@ struct ShelfView: View {
                     }
 
                     LazyVGrid(columns: LibraryGrid.columns, spacing: 16) {
-                        ForEach(shelf.entries) { entry in
+                        ForEach(filteredEntries) { entry in
                             if let item = entry.item, let target = target(for: item) {
                                 NavigationLink(value: target) {
-                                    CoverTile(item: item, shelfAction: .toggle)
+                                    CoverTile(item: item, shelfAction: .toggle,
+                                              newChapterCount: updates.newCount(for: item.url))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -134,6 +195,11 @@ struct ShelfView: View {
                 }
             }
             .padding(16)
+        }
+        .refreshable {
+            await updates.check(entries: shelf.entries) { url in
+                store.client(for: url)
+            }
         }
     }
 

@@ -30,6 +30,8 @@ struct CoverBox: View {
     let item: WebDAVItem
     var width: CGFloat? = nil
     var shelfAction: CoverShelfAction = .none
+    /// 新话数（书架检查发现章节变多时 >0），封面右上角挂「新 N」角标。
+    var newChapterCount: Int = 0
     /// Actions shown at the top of the long-press menu (e.g. restore / delete
     /// in the private shelf).
     var extraMenu: [CoverMenuItem] = []
@@ -59,6 +61,18 @@ struct CoverBox: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
             )
+            .overlay(alignment: .topTrailing) {
+                if newChapterCount > 0 {
+                    Text("新 \(newChapterCount)")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange, in: Capsule())
+                        .padding(6)
+                        .accessibilityLabel("有 \(newChapterCount) 话新更新")
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contextMenu { coverMenu }
             .photosPicker(isPresented: $showPhotoPicker,
@@ -187,10 +201,12 @@ struct CoverTile: View {
     let item: WebDAVItem
     var shelfAction: CoverShelfAction = .none
     var extraMenu: [CoverMenuItem] = []
+    var newChapterCount: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            CoverBox(item: item, shelfAction: shelfAction, extraMenu: extraMenu)
+            CoverBox(item: item, shelfAction: shelfAction, extraMenu: extraMenu,
+                     newChapterCount: newChapterCount)
             Text(item.displayName)
                 .font(.caption)
                 .lineLimit(2)
