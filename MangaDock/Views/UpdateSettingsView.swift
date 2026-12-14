@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 设置 → 检查更新。
+/// 设置 → 关于（检查更新并入这一页，3.7 起不再单设「检查更新」入口）。
 ///
 /// 版本信息来自 GitHub Release。iOS 装包这件事 App 自己做不了，
 /// 所以这一页只做到「把 IPA 抓到本机 + 拉起分享面板」，
@@ -32,8 +32,19 @@ struct UpdateSettingsView: View {
             }
 
             statusSection
+
+            Section {
+                LabeledContent("支持格式", value: "CBZ / ZIP / PDF / 图片文件夹")
+                Text("不支持 CBR（RAR），CBR 可以先转成 CBZ。PDF 会整本下载后逐页渲染。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } header: {
+                Text("关于漫画坞")
+            } footer: {
+                Text("漫画坞 · 连接你自己的服务器，不经过任何第三方。")
+            }
         }
-        .navigationTitle("检查更新")
+        .navigationTitle("关于")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: Binding(get: { sharing.map { ShareItem(url: $0) } },
                              set: { if $0 == nil { sharing = nil } })) { item in

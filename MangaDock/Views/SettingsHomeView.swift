@@ -54,17 +54,11 @@ struct SettingsHomeView: View {
                 NavigationLink {
                     UpdateSettingsView()
                 } label: {
-                    row(icon: "arrow.down.circle", title: "检查更新",
+                    row(icon: "info.circle", title: "关于",
                         detail: updater.hasUpdate
                             ? "有新版 \(updater.availableVersion ?? "")"
                             : AppVersion.short,
                         detailColor: updater.hasUpdate ? .orange : .secondary)
-                }
-
-                NavigationLink {
-                    AboutSettingsView()
-                } label: {
-                    row(icon: "info.circle", title: "关于", detail: AppVersion.short)
                 }
             } header: {
                 Text("其他")
@@ -416,25 +410,7 @@ struct SyncSettingsView: View {
 
 // MARK: - About
 
-struct AboutSettingsView: View {
-    var body: some View {
-        Form {
-            Section {
-                LabeledContent("版本", value: AppVersion.full)
-                LabeledContent("支持格式", value: "CBZ / ZIP / PDF / 图片文件夹")
-            }
-            Section {
-                Text("不支持 CBR（RAR），CBR 可以先转成 CBZ。PDF 会整本下载后逐页渲染。")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            } footer: {
-                Text("漫画坞 · 连接你自己的 WebDAV 服务器，不经过任何第三方。")
-            }
-        }
-        .navigationTitle("关于")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
+
 
 /// Single source of truth for the version string, read from the bundle so the
 /// label can never desync from the actual build.
