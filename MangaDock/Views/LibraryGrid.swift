@@ -205,8 +205,8 @@ struct CoverTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            CoverBox(item: item, shelfAction: shelfAction, extraMenu: extraMenu,
-                     newChapterCount: newChapterCount)
+            CoverBox(item: item, shelfAction: shelfAction,
+                     newChapterCount: newChapterCount, extraMenu: extraMenu)
             Text(item.displayName)
                 .font(.caption)
                 .lineLimit(2)
