@@ -31,7 +31,7 @@ final class ABSClient {
         self.session = URLSession(configuration: configuration)
     }
 
-    enum ABSError: LocalizedError {
+    enum ABSError: LocalizedError, Equatable {
         case authFailed
         case http(Int)
         case badResponse

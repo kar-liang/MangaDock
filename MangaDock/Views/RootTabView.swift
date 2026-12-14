@@ -68,12 +68,11 @@ struct RootTabView: View {
             }
         }
         .tabViewBottomAccessory {
-            if listenEngine.hasBook {
-                ListenMiniPlayerView(
-                    onOpen: { showPlayer = true },
-                    artworkTransitionID: Self.artworkTransitionID,
-                    artworkTransitionNamespace: playerNamespace)
-            }
+            // 迷你条内部按 hasBook 显隐（XMGO 同款挂法）
+            ListenMiniPlayerView(
+                onOpen: { showPlayer = true },
+                artworkTransitionID: Self.artworkTransitionID,
+                artworkTransitionNamespace: playerNamespace)
         }
         .fullScreenCover(isPresented: $showPlayer) {
             ListenPlayerView(
