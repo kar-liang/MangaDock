@@ -68,8 +68,6 @@ struct ListenSnapshot: Codable {
     var totalDuration: Double
 }
 
-@MainActor
-@Observable
 /// 按书记住「用转码播放」：直链 MP3 在远程跳转时播放器靠码率估算
 /// 落点，VBR 文件估算误差会让字幕与声音对不齐（连续播放不受影响）；
 /// HLS 转码按分片定位，落点准确。检测到估算不可靠时自动打开，
@@ -104,6 +102,8 @@ enum ListenTranscodePreference {
     }
 }
 
+@MainActor
+@Observable
 final class ListenPlayerEngine {
     static let shared = ListenPlayerEngine(
         settings: ListenPlaybackSettingsStore(),
