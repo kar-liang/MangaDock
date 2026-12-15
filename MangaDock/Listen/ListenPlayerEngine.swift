@@ -70,6 +70,40 @@ struct ListenSnapshot: Codable {
 
 @MainActor
 @Observable
+/// 按书记住「用转码播放」：直链 MP3 在远程跳转时播放器靠码率估算
+/// 落点，VBR 文件估算误差会让字幕与声音对不齐（连续播放不受影响）；
+/// HLS 转码按分片定位，落点准确。检测到估算不可靠时自动打开，
+/// 也可在字幕菜单里手动开关。
+enum ListenTranscodePreference {
+    private static let onKey = "mangadock.listen.transcodeBooks"
+    private static let offKey = "mangadock.listen.directBooks"
+
+    static func prefersTranscode(bookId: String) -> Bool {
+        let set = UserDefaults.standard.stringArray(forKey: onKey) ?? []
+        return set.contains(bookId)
+    }
+
+    /// 用户手动切回过直链：自动检测不再反复把他切回转码
+    static func hasExplicitDirectPreference(bookId: String) -> Bool {
+        let set = UserDefaults.standard.stringArray(forKey: offKey) ?? []
+        return set.contains(bookId)
+    }
+
+    static func setPrefersTranscode(_ value: Bool, bookId: String) {
+        var on = Set(UserDefaults.standard.stringArray(forKey: onKey) ?? [])
+        var off = Set(UserDefaults.standard.stringArray(forKey: offKey) ?? [])
+        if value {
+            on.insert(bookId)
+            off.remove(bookId)
+        } else {
+            on.remove(bookId)
+            off.insert(bookId)
+        }
+        UserDefaults.standard.set(Array(on), forKey: onKey)
+        UserDefaults.standard.set(Array(off), forKey: offKey)
+    }
+}
+
 final class ListenPlayerEngine {
     static let shared = ListenPlayerEngine(
         settings: ListenPlaybackSettingsStore(),
@@ -141,6 +175,12 @@ final class ListenPlayerEngine {
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored private var sessionActive = false
     @ObservationIgnored private var needsLoad = false
+    /// needsLoad 暂停态下用户点选/拖动的落点：会话还没建、不能立刻 seek，
+    /// 先记下，下次 play() 重建会话时按 explicitStart 原样用，
+    /// 不走断点恢复的取大口径（否则点比断点靠前的行会被顶回断点）
+    @ObservationIgnored private var pendingExplicitStart: Double?
+    /// 直链 seek 可靠性检测每会话只自动切一次转码，避免反复重建
+    @ObservationIgnored private var seekReliabilityRebuilt = false
     @ObservationIgnored private var pendingGlobalStart: TimeInterval?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
@@ -254,6 +294,8 @@ final class ListenPlayerEngine {
         statusMessage = nil
         wantsPlayback = true
         needsLoad = false
+        pendingExplicitStart = nil
+        seekReliabilityRebuilt = false
         refreshEffectiveSpeed()
         updateNowPlaying()
 
@@ -268,9 +310,11 @@ final class ListenPlayerEngine {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let session = try await client.play(itemId: book.id,
-                                                    deviceId: self.accountStore.deviceId,
-                                                    forceTranscode: forceTranscode)
+                let session = try await client.play(
+                    itemId: book.id,
+                    deviceId: self.accountStore.deviceId,
+                    forceTranscode: forceTranscode
+                        || ListenTranscodePreference.prefersTranscode(bookId: book.id))
                 guard self.epoch == myEpoch, self.bookId == book.id else { return }
                 let serverProgress = try? await client.progress(itemId: book.id)
                 guard self.epoch == myEpoch, self.bookId == book.id else { return }
@@ -384,7 +428,9 @@ final class ListenPlayerEngine {
     func play() {
         guard bookId != nil else { return }
         if needsLoad {
-            reopenSession()
+            let pending = pendingExplicitStart
+            pendingExplicitStart = nil
+            reopenSession(explicitStart: pending)
             return
         }
         wantsPlayback = true
@@ -449,7 +495,11 @@ final class ListenPlayerEngine {
             chapterIndex = ListenChapterMath.chapterIndex(forGlobalTime: target, chapters: chapters)
             saveSnapshot(force: true)
             updateNowPlaying()
-            if autoplay { reopenSession(explicitStart: target) }
+            if autoplay {
+                reopenSession(explicitStart: target)
+            } else {
+                pendingExplicitStart = target
+            }
             return
         }
         loadChapter(containing: target, autoplay: autoplay)
@@ -621,6 +671,7 @@ final class ListenPlayerEngine {
         case .failed:
             handlePlaybackFailure(item: item, error: item.error, interrupted: false)
         case .readyToPlay:
+            checkSeekReliability(item)
             if let pendingGlobalStart {
                 self.pendingGlobalStart = nil
                 let stream = streams[loadedStreamIndex ?? 0]
@@ -634,6 +685,29 @@ final class ListenPlayerEngine {
         default:
             break
         }
+    }
+
+    /// 直链 seek 可靠性检测：播放器对远程 MP3 的时长是按码率估算的，
+    /// 与服务器实测时长差得多，说明跳转落点也会按同一估算偏掉
+    /// （连续播放不受影响，点行/拖进度后字幕时快时慢）。检测到就
+    /// 自动切转码（HLS 按分片定位，落点准确）并按书记住。
+    private func checkSeekReliability(_ item: AVPlayerItem) {
+        guard !isTranscoded, !seekReliabilityRebuilt,
+              let loadedStreamIndex, streams.indices.contains(loadedStreamIndex),
+              let bookId else { return }
+        let itemDuration = item.duration.seconds
+        let streamDuration = streams[loadedStreamIndex].duration
+        guard itemDuration.isFinite, itemDuration > 0, streamDuration > 0 else { return }
+        let mismatch = abs(itemDuration - streamDuration)
+        diag("listen", "流时长核对 播放器=\(Int(itemDuration))s 服务器=\(Int(streamDuration))s 差=\(Int(mismatch))s")
+        guard mismatch > max(3, streamDuration * 0.01) else { return }
+        guard !ListenTranscodePreference.hasExplicitDirectPreference(bookId: bookId)
+        else { return }
+        seekReliabilityRebuilt = true
+        ListenTranscodePreference.setPrefersTranscode(true, bookId: bookId)
+        statusMessage = "这本书的音频跳转定位不准，已切换转码播放"
+        diag("listen", "直链时长估算偏差过大，自动转码 《\(bookTitle)》")
+        rebuildSession(forceTranscode: true)
     }
 
     private func itemDidPlayToEnd() {
@@ -665,7 +739,7 @@ final class ListenPlayerEngine {
             transcodeRetried = true
             statusMessage = "直链地址失效，正在尝试转码播放…"
             diag("listen", "直链 404，自动转码重试 《\(bookTitle)》")
-            rebuildWithTranscode()
+            rebuildSession(forceTranscode: true)
             return
         }
         if interrupted, !notFound {
@@ -675,8 +749,17 @@ final class ListenPlayerEngine {
         }
     }
 
-    /// 关掉当前 session，用 forceTranscode 重建并回到失败位置继续播。
-    private func rebuildWithTranscode() {
+    /// 手动开关转码（字幕菜单）：记住偏好并按当前位置重建会话
+    func setTranscodePreference(_ enabled: Bool) {
+        guard let bookId else { return }
+        ListenTranscodePreference.setPrefersTranscode(enabled, bookId: bookId)
+        if enabled != isTranscoded {
+            rebuildSession(forceTranscode: enabled)
+        }
+    }
+
+    /// 关掉当前 session，按指定直链/转码重建并回到当前位置继续播。
+    private func rebuildSession(forceTranscode: Bool) {
         guard let bookId, let accountId,
               let account = accountStore.accounts.first(where: { $0.id == accountId })
         else {
@@ -692,8 +775,8 @@ final class ListenPlayerEngine {
                 let detail = try await client.item(id: bookId)
                 guard self.bookId == bookId else { return }
                 self.play(book: detail, account: account,
-                          resumeOverride: resumeAt > 0 ? resumeAt : nil,
-                          forceTranscode: true)
+                          explicitStart: resumeAt,
+                          forceTranscode: forceTranscode)
             } catch {
                 guard self.bookId == bookId else { return }
                 diag("listen", "转码重试开书失败 \(error.localizedDescription)")

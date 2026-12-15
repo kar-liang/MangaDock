@@ -813,6 +813,15 @@ struct ListenPlayerView: View {
                                   systemImage: "arrow.counterclockwise")
                         }
                     }
+                    Button {
+                        engine.setTranscodePreference(!engine.isTranscoded)
+                        pokeControls()
+                    } label: {
+                        Label(engine.isTranscoded
+                              ? "转码播放中（切回直链）"
+                              : "转码播放（跳转更准）",
+                              systemImage: "arrow.triangle.2.circlepath")
+                    }
                 }
             }
         } label: {

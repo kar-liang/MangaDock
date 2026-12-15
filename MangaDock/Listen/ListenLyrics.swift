@@ -823,6 +823,32 @@ struct ListenLyricsListView: View {
                         withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
                             proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
                         }
+                        // 远距离跳转时懒加载行高未测准，第一次滚动可能落偏；
+                        // 等行实现后再补滚一次对齐（2026-12-15 反馈拖进度后定位不到）
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(0.4))
+                            guard following else { return }
+                            let currentTarget = lyrics.activeInterludeIndex(at: displayPosition)
+                                .map { "interlude-\($0)" }
+                                ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
+                            guard currentTarget == target else { return }
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                            }
+                        }
+                    }
+                    // 位置大跳变（拖进度/点行/切章）立即恢复跟随并定位，
+                    // 不等浏览回跟的 4 秒计时
+                    .onChange(of: engine.position) { old, new in
+                        if abs(new - old) > 3 {
+                            following = true
+                        }
+                    }
+                    .onChange(of: following) { _, isFollowing in
+                        guard isFollowing else { return }
+                        withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
+                            proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                        }
                     }
                     // 控制区隐藏/唤回时视口高度变化，当前行重新对齐焦点
                     .onChange(of: geo.size.height) { _, _ in
