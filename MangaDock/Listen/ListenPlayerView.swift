@@ -523,14 +523,24 @@ struct ListenPlayerView: View {
                                  - Layout.coreHeight - Layout.bottomPadding)
             let side = coverSide(contentWidth: contentWidth,
                                  height: height, zoneHeight: zoneHeight)
+            // 字幕模式控制区隐藏后，封面区向下扩展占满控制区的位置，
+            // 字幕铺满全屏；封面尺寸仍按未扩展的区高算，飞行动画不受影响
+            let controlsCollapsed = showLyrics && !controlsVisible
+            let effectiveZoneHeight = controlsCollapsed
+                ? zoneHeight + Layout.coreHeight : zoneHeight
             VStack(spacing: 0) {
                 dragHandle
-                coverZone(height: zoneHeight, side: side, width: contentWidth)
+                coverZone(height: effectiveZoneHeight, side: side,
+                          width: contentWidth)
                 controlBlock
+                    .frame(height: controlsCollapsed ? 0 : Layout.coreHeight)
+                    .clipped()
             }
             .padding(.horizontal, Layout.horizontalPadding)
             .padding(.top, Layout.topInset)
             .frame(width: width, height: height, alignment: .top)
+            .animation(.easeInOut(duration: 0.35), value: controlsVisible)
+            .animation(.easeInOut(duration: 0.35), value: showLyrics)
         }
     }
 

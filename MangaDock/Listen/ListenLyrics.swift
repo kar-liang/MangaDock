@@ -774,6 +774,13 @@ struct ListenLyricsListView: View {
                             proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
                         }
                     }
+                    // 控制区隐藏/唤回时视口高度变化，当前行重新对齐焦点
+                    .onChange(of: geo.size.height) { _, _ in
+                        guard following else { return }
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                        }
+                    }
                     .task {
                         proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: focusPosition))
                     }
@@ -785,7 +792,8 @@ struct ListenLyricsListView: View {
 
     private func bottomOverlay(lyrics: LoadedLyrics, targetID: String,
                                proxy: ScrollViewProxy) -> some View {
-        VStack(spacing: 8) {
+        // 只留「回到当前行」：字幕文件名不显示（Yuan 2026-12-15 定）
+        Group {
             if !following, lyrics.isTimed {
                 Button {
                     following = true
@@ -803,10 +811,6 @@ struct ListenLyricsListView: View {
                 }
                 .buttonStyle(.plain)
             }
-            Text(lyrics.sourceName)
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.45))
-                .lineLimit(1)
         }
         .padding(.bottom, 10)
     }
