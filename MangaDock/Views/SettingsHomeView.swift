@@ -7,7 +7,6 @@ import SwiftUI
 struct SettingsHomeView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var downloads = DownloadStore.shared
-    @ObservedObject private var diagLog = DiagLog.shared
     @ObservedObject private var updater = Updater.shared
 
     var body: some View {
@@ -43,12 +42,10 @@ struct SettingsHomeView: View {
 
             Section {
                 NavigationLink {
-                    DiagnosticsView()
+                    LogView()
                 } label: {
-                    row(icon: "stethoscope", title: "诊断日志",
-                        detail: diagLog.isEnabled
-                            ? (diagLog.entries.isEmpty ? "记录中" : "记录中 · \(diagLog.entries.count) 条")
-                            : "已关闭")
+                    row(icon: "list.clipboard", title: "运行日志",
+                        detail: "最近 3 天")
                 }
 
                 NavigationLink {

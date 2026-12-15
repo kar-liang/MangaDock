@@ -357,7 +357,7 @@ final class ListenPlayerEngine {
                 self.loadChapter(containing: start, autoplay: true)
             } catch {
                 guard self.epoch == myEpoch else { return }
-                diag("listen", "开书失败 《\(book.title)》 \(error.localizedDescription)")
+                diag("listen", "开书失败 《\(book.title)》 \(error.localizedDescription)", level: .error)
                 self.fail(error)
             }
         }
@@ -608,7 +608,7 @@ final class ListenPlayerEngine {
                 item = pre.item
                 prefetched = nil
             } else {
-                item = AVPlayerItem(url: stream.url)
+                item = makeItem(url: stream.url)
             }
             attachItemObservers(item)
             player.replaceCurrentItem(with: item)
@@ -627,9 +627,21 @@ final class ListenPlayerEngine {
               let chapter = currentChapter,
               chapter.trackIndex + 1 < streams.count else { return }
         let nextIndex = chapter.trackIndex + 1
-        let item = AVPlayerItem(url: streams[nextIndex].url)
+        let item = makeItem(url: streams[nextIndex].url)
         item.asset.loadValuesAsynchronously(forKeys: ["playable"]) {}
         prefetched = (nextIndex, item)
+    }
+
+    /// 建播放 item：带 Authorization 头，HLS 分片请求才有鉴权
+    /// （播放列表 URL 上的 ?token= 不会传递到分片）。
+    private func makeItem(url: URL) -> AVPlayerItem {
+        if let header = client?.streamingAuthorizationHeader {
+            let asset = AVURLAsset(
+                url: url,
+                options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": header]])
+            return AVPlayerItem(asset: asset)
+        }
+        return AVPlayerItem(url: url)
     }
 
     private func attachItemObservers(_ item: AVPlayerItem) {
@@ -661,7 +673,11 @@ final class ListenPlayerEngine {
             forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
         ) { [weak self, weak item] _ in
             guard let self, let item, self.player.currentItem === item else { return }
-            diag("listen", "播放卡住（缓冲中断）")
+            let event = item.errorLog()?.events.last
+            let detail = event.map {
+                " 状态=\($0.errorStatusCode) \($0.errorComment ?? "")"
+            } ?? ""
+            diag("listen", "播放卡住（缓冲中断）\(detail)", level: .warn)
         })
     }
 
@@ -706,7 +722,7 @@ final class ListenPlayerEngine {
         seekReliabilityRebuilt = true
         ListenTranscodePreference.setPrefersTranscode(true, bookId: bookId)
         statusMessage = "这本书的音频跳转定位不准，已切换转码播放"
-        diag("listen", "直链时长估算偏差过大，自动转码 《\(bookTitle)》")
+        diag("listen", "直链时长估算偏差过大，自动转码 《\(bookTitle)》", level: .warn)
         rebuildSession(forceTranscode: true)
     }
 
@@ -731,14 +747,14 @@ final class ListenPlayerEngine {
         let uriText = event?.uri.flatMap(URL.init(string:)).map(ListenFailureDiagnostics.sanitized)
             ?? loadedStreamIndex.flatMap { streams.indices.contains($0) ? ListenFailureDiagnostics.sanitized(streams[$0].url) : nil }
             ?? "无"
-        diag("listen", "\(interrupted ? "播放中断" : "播放器加载失败") 《\(bookTitle)》 \(streamText) \(isTranscoded ? "转码" : "直链") HTTP=\(statusCode.map(String.init) ?? "-") 域=\(nsError?.domain ?? "-") 码=\(nsError?.code ?? 0) \(event?.errorComment ?? "") 地址=\(uriText) token=\(client?.streamTokenDescription ?? "-") 位置=\(Int(position))s")
+        diag("listen", "\(interrupted ? "播放中断" : "播放器加载失败") 《\(bookTitle)》 \(streamText) \(isTranscoded ? "转码" : "直链") HTTP=\(statusCode.map(String.init) ?? "-") 域=\(nsError?.domain ?? "-") 码=\(nsError?.code ?? 0) \(event?.errorComment ?? "") 地址=\(uriText) token=\(client?.streamTokenDescription ?? "-") 位置=\(Int(position))s", level: .error)
 
         // 直链 404：可能是代理拦 /file/ 路径，换 HLS 转码路径再试一次；
         // 若是文件本体读不到，转码同样会 404，日志能区分
         if notFound, !isTranscoded, !transcodeRetried {
             transcodeRetried = true
             statusMessage = "直链地址失效，正在尝试转码播放…"
-            diag("listen", "直链 404，自动转码重试 《\(bookTitle)》")
+            diag("listen", "直链 404，自动转码重试 《\(bookTitle)》", level: .warn)
             rebuildSession(forceTranscode: true)
             return
         }
@@ -747,6 +763,20 @@ final class ListenPlayerEngine {
         } else {
             failMessage(ListenFailureDiagnostics.userMessage(notFound: notFound, transcoded: isTranscoded))
         }
+    }
+
+    /// 字幕同步需要准确定位：直链 MP3 跳转靠估算，时长对得上也
+    /// 可能偏几秒（Xing 索引粒度约 1%），时长核对查不出来。
+    /// 有字幕的书直接切转码（HLS 按分片定位，落点准）并按书记住；
+    /// 用户手动切回过直链的不再自动切。
+    func setSubtitleAccuracyNeeded(_ needed: Bool) {
+        guard needed, let bookId, !isTranscoded else { return }
+        guard !ListenTranscodePreference.hasExplicitDirectPreference(bookId: bookId)
+        else { return }
+        ListenTranscodePreference.setPrefersTranscode(true, bookId: bookId)
+        statusMessage = "字幕同步需要准确定位，已切换转码播放"
+        diag("listen", "字幕已加载，切转码保证定位准确 《\(bookTitle)》", level: .warn)
+        rebuildSession(forceTranscode: true)
     }
 
     /// 手动开关转码（字幕菜单）：记住偏好并按当前位置重建会话
@@ -779,7 +809,7 @@ final class ListenPlayerEngine {
                           forceTranscode: forceTranscode)
             } catch {
                 guard self.bookId == bookId else { return }
-                diag("listen", "转码重试开书失败 \(error.localizedDescription)")
+                diag("listen", "转码重试开书失败 \(error.localizedDescription)", level: .error)
                 self.failMessage(ListenFailureDiagnostics.userMessage(notFound: true, transcoded: true))
             }
         }
@@ -879,7 +909,7 @@ final class ListenPlayerEngine {
                 sessionActive = true
             }
         } catch {
-            diag("listen", "无法启用音频输出 \(error.localizedDescription)")
+            diag("listen", "无法启用音频输出 \(error.localizedDescription)", level: .error)
             failMessage("无法启用音频输出")
             return
         }
@@ -958,7 +988,7 @@ final class ListenPlayerEngine {
                     // 偏差大时记日志区分是落点问题还是字幕时间轴问题
                     let landed = self.player.currentTime().seconds
                     if landed.isFinite, abs(landed - seconds) > 1.5 {
-                        diag("listen", "seek 落点偏差 目标=\(Int(seconds))s 实际=\(Int(landed))s \(self.isTranscoded ? "转码" : "直链")")
+                        diag("listen", "seek 落点偏差 目标=\(Int(seconds))s 实际=\(Int(landed))s \(self.isTranscoded ? "转码" : "直链")", level: .warn)
                     }
                     if thenPlay, self.wantsPlayback {
                         self.activateSessionAndPlay()

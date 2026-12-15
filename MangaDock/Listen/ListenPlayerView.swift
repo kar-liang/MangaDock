@@ -415,6 +415,9 @@ struct ListenPlayerView: View {
                         bookId: bookId, accountId: accountId,
                         trackIndex: engine.currentTrackIndex,
                         trackStartOffset: engine.currentTrackStartOffset)
+                    if lyricsLoader.lyrics != nil {
+                        engine.setSubtitleAccuracyNeeded(true)
+                    }
                 }
                 .onChange(of: showLyrics) { _, open in
                     if open {

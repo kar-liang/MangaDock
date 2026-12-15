@@ -124,7 +124,6 @@ final class WebDAVClient: @unchecked Sendable {
     /// 统一的网络日志：`方法 路径 状态 耗时 大小`。
     /// 只记路径不记 query / 完整 host —— 日志要能贴出来，别带账号信息。
     private func trace(_ method: String, _ url: URL, status: Int?, from: Date, bytes: Int?) {
-        guard DiagLog.shared.isEnabled else { return }
         var parts = ["\(method) \(url.path.isEmpty ? "/" : url.path)",
                      status.map(String.init) ?? "FAIL",
                      diagElapsed(from)]

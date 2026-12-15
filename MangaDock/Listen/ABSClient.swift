@@ -309,6 +309,16 @@ final class ABSClient {
     }
 
     /// 流 URL 里 token 的形态（只报种类和长度，日志脱敏用，绝不记值）
+    /// 播流请求头：HLS 播放列表 URL 上的 ?token= 不会带到分片请求，
+    /// 分片会因无鉴权被拒（转码播不出来）；用 Authorization 头给
+    /// 播放器的每个请求（播放列表 + 分片）都带上。与 streamURL
+    /// 同一 token 口径：legacy 优先。
+    var streamingAuthorizationHeader: String? {
+        if let legacyToken { return "Bearer \(legacyToken)" }
+        if let accessToken { return "Bearer \(accessToken)" }
+        return nil
+    }
+
     var streamTokenDescription: String {
         if let legacyToken { return "legacy(\(legacyToken.count))" }
         if let accessToken { return "jwt(\(accessToken.count))" }
