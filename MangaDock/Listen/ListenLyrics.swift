@@ -793,7 +793,12 @@ struct ListenLyricsListView: View {
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottom) {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: lineSpacing) {
+                        // 非懒加载：LazyVStack 下 scrollTo/scrollPosition
+                        // 对未实现行远跳都不可靠（3.27–3.30 三轮真机
+                        // 实测：远目标行永远实现不了），全行一次生成
+                        // 后 scrollTo 精确落点。章节行数通常 200–300，
+                        // 一次布局成本可接受
+                        VStack(alignment: .leading, spacing: lineSpacing) {
                             Color.clear.frame(height: geo.size.height * focusPosition)
                             ForEach(lyrics.lines) { line in
                                 lyricRow(line, lyrics: lyrics,
