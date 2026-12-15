@@ -140,6 +140,8 @@ final class ListenPlayerEngine {
     private(set) var isLocalFile = false
     /// 正在下载的章节缓存任务，按流序号去重
     @ObservationIgnored private var cacheTasks: [Int: Task<Void, Never>] = [:]
+    /// 章节缓存下载失败的自动重试次数（每流每会话最多重试一次）
+    @ObservationIgnored private var cacheRetryCounts: [Int: Int] = [:]
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored private var sessionActive = false
     @ObservationIgnored private var needsLoad = false
@@ -384,6 +386,7 @@ final class ListenPlayerEngine {
         isLocalFile = false
         for task in cacheTasks.values { task.cancel() }
         cacheTasks = [:]
+        cacheRetryCounts = [:]
         bookId = nil
         accountId = nil
         bookTitle = ""
@@ -606,7 +609,11 @@ final class ListenPlayerEngine {
             state = .loading
             isBuffering = true
             let item: AVPlayerItem
-            if let pre = prefetched, pre.streamIndex == chapter.trackIndex {
+            // 预取的远程 item 不能压过已下好的本地缓存：预取在章首就
+            // 建好，缓存通常几秒后才下完，若按预取优先切章会整章播
+            // 远程、定位又不准（3.22 复查发现）。缓存已就绪时用本地。
+            if let pre = prefetched, pre.streamIndex == chapter.trackIndex,
+               pre.isLocal || cachedFileURL(for: stream) == nil {
                 item = pre.item
                 isLocalFile = pre.isLocal
                 prefetched = nil
@@ -649,6 +656,14 @@ final class ListenPlayerEngine {
               chapter.trackIndex + 1 < streams.count else { return }
         let nextIndex = chapter.trackIndex + 1
         ensureCached(streamIndex: nextIndex)
+        // 预取 item 过期就丢弃重建：切到别的章后旧预取对不上新
+        // 下一章；远程预取在缓存下好后也要换成本地 item，
+        // 否则章末切换用的还是远程那份
+        if let pre = prefetched,
+           pre.streamIndex != nextIndex
+               || (!pre.isLocal && cachedFileURL(for: streams[nextIndex]) != nil) {
+            prefetched = nil
+        }
         guard prefetched == nil else { return }
         let item: AVPlayerItem
         let isLocal: Bool
@@ -842,6 +857,7 @@ final class ListenPlayerEngine {
                 let bytes = try await client.downloadStream(url: stream.url, to: destination)
                 guard let self, self.epoch == myEpoch else { return }
                 self.cacheTasks[streamIndex] = nil
+                self.cacheRetryCounts[streamIndex] = nil
                 diag("listen", "章节缓存完成 流\(streamIndex + 1) \(bytes / 1024)KB")
                 ListenChapterCache.evictIfNeeded(keeping: self.cacheKeepSet())
                 if self.loadedStreamIndex == streamIndex, !self.isLocalFile {
@@ -852,6 +868,18 @@ final class ListenPlayerEngine {
                 guard let self, self.epoch == myEpoch else { return }
                 self.cacheTasks[streamIndex] = nil
                 diag("listen", "章节缓存失败 流\(streamIndex + 1)：\(error.localizedDescription)", level: .warn)
+                // 下载失败不重试的话整章都停在远程播、定位不准；
+                // 网络抖动多半是一过性的，隔 10 秒自动重试一次
+                let retries = self.cacheRetryCounts[streamIndex] ?? 0
+                if retries < 1 {
+                    self.cacheRetryCounts[streamIndex] = retries + 1
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(10))
+                        guard let self, self.epoch == myEpoch else { return }
+                        diag("listen", "章节缓存重试 流\(streamIndex + 1)")
+                        self.ensureCached(streamIndex: streamIndex)
+                    }
+                }
             }
         }
     }
@@ -861,7 +889,12 @@ final class ListenPlayerEngine {
         guard streams.indices.contains(streamIndex),
               let url = cachedFileURL(for: streams[streamIndex]) else { return }
         let stream = streams[streamIndex]
-        let itemTime = ListenChapterMath.itemTime(global: position, trackStartOffset: stream.startOffset)
+        // seek 还在飞时 position 可能还没更新到落点（tick 按
+        // currentTime 写回），此时切换按 seek 目标落点，
+        // 免得刚点的那行被切换丢掉
+        let targetGlobal = (seekPendingSince != nil && lastSeekTargetGlobal >= 0)
+            ? lastSeekTargetGlobal : position
+        let itemTime = ListenChapterMath.itemTime(global: targetGlobal, trackStartOffset: stream.startOffset)
         let item = AVPlayerItem(url: url)
         attachItemObservers(item)
         player.replaceCurrentItem(with: item)
