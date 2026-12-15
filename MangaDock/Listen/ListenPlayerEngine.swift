@@ -819,9 +819,9 @@ final class ListenPlayerEngine {
 
     private func cachedFileURL(for stream: ListenTrackStream) -> URL? {
         guard let bookId, let accountId else { return nil }
-        return ListenChapterCache.existingFile(
+        return ListenChapterCache.playableFile(
             accountId: accountId, bookId: bookId,
-            streamIndex: stream.index, fileExtension: stream.fileExtension)
+            streamIndex: stream.index, sourceExtension: stream.fileExtension)
     }
 
     private func cacheKeepSet() -> Set<String> {
@@ -829,17 +829,25 @@ final class ListenPlayerEngine {
         var keep: Set<String> = []
         for index in [loadedStreamIndex, loadedStreamIndex.map { $0 + 1 }] {
             if let index, streams.indices.contains(index) {
+                let stream = streams[index]
                 keep.insert(ListenChapterCache.fileName(
                     accountId: accountId, bookId: bookId,
-                    streamIndex: streams[index].index,
-                    fileExtension: streams[index].fileExtension))
+                    streamIndex: stream.index,
+                    fileExtension: stream.fileExtension))
+                keep.insert(ListenChapterCache.fileName(
+                    accountId: accountId, bookId: bookId,
+                    streamIndex: stream.index,
+                    fileExtension: ListenChapterCache.playableExtension(
+                        sourceExtension: stream.fileExtension)))
             }
         }
         return keep
     }
 
-    /// 后台把一条流的文件下到本地缓存；下好且正在播这条流时
-    /// 在当前位置无缝切到本地文件（本地 seek 逐帧精确）。
+    /// 后台把一条流的文件下到本地缓存；MP3 还要转封装成 M4A
+    /// （AVPlayer 对 MP3 的 seek 靠索引估算，本地也偏；M4A 有
+    /// 逐样本表，seek 精确）。备好且正在播这条流时在当前位置
+    /// 无缝切过去。
     private func ensureCached(streamIndex: Int) {
         guard !isTranscoded, let bookId, let accountId, let client,
               streams.indices.contains(streamIndex),
@@ -854,11 +862,34 @@ final class ListenPlayerEngine {
         diag("listen", "章节缓存开始 流\(streamIndex + 1)/\(streams.count)")
         cacheTasks[streamIndex] = Task { [weak self] in
             do {
-                let bytes = try await client.downloadStream(url: stream.url, to: destination)
+                if ListenChapterCache.existingFile(
+                    accountId: accountId, bookId: bookId,
+                    streamIndex: stream.index,
+                    fileExtension: stream.fileExtension) == nil {
+                    let bytes = try await client.downloadStream(url: stream.url, to: destination)
+                    diag("listen", "章节缓存完成 流\(streamIndex + 1) \(bytes / 1024)KB")
+                }
                 guard let self, self.epoch == myEpoch else { return }
+                if stream.fileExtension == "mp3",
+                   !ListenChapterCache.hasRemuxFailed(accountId: accountId, bookId: bookId,
+                                                      streamIndex: stream.index) {
+                    let m4aURL = ListenChapterCache.fileURL(
+                        accountId: accountId, bookId: bookId,
+                        streamIndex: stream.index, fileExtension: "m4a")
+                    let remuxed = await ListenChapterCache.remuxToM4A(
+                        source: destination, destination: m4aURL)
+                    guard self.epoch == myEpoch else { return }
+                    if remuxed {
+                        try? FileManager.default.removeItem(at: destination)
+                        diag("listen", "章节转封装完成 流\(streamIndex + 1)（M4A，seek 精确）")
+                    } else {
+                        ListenChapterCache.markRemuxFailed(
+                            accountId: accountId, bookId: bookId, streamIndex: stream.index)
+                        diag("listen", "章节转封装失败 流\(streamIndex + 1)，回退 MP3 本地播", level: .warn)
+                    }
+                }
                 self.cacheTasks[streamIndex] = nil
                 self.cacheRetryCounts[streamIndex] = nil
-                diag("listen", "章节缓存完成 流\(streamIndex + 1) \(bytes / 1024)KB")
                 ListenChapterCache.evictIfNeeded(keeping: self.cacheKeepSet())
                 if self.loadedStreamIndex == streamIndex, !self.isLocalFile {
                     self.swapToLocalFile(streamIndex: streamIndex)
@@ -1181,7 +1212,7 @@ final class ListenPlayerEngine {
                     // finished=false 说明 seek 被打断/没真正落点
                     let landed = self.player.currentTime().seconds
                     if finished { self.transcodeStallRetries = 0 }
-                    diag("listen", "seek 完成=\(finished) 目标=\(Int(seconds))s 实际=\(landed.isFinite ? Int(landed) : -1)s \(self.isTranscoded ? "转码" : "直链")",
+                    diag("listen", "seek 完成=\(finished) 目标=\(String(format: "%.1f", seconds))s 实际=\(landed.isFinite ? String(format: "%.1f", landed) : "-1")s \(self.isLocalFile ? "本地" : (self.isTranscoded ? "转码" : "直链"))",
                          level: finished && landed.isFinite && abs(landed - seconds) <= 1.5 ? .info : .warn)
                     if thenPlay, self.wantsPlayback {
                         self.activateSessionAndPlay()

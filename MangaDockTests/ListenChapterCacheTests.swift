@@ -53,6 +53,13 @@ final class ListenChapterCacheTests: XCTestCase {
         XCTAssertEqual(victims, ["old.mp3"])
     }
 
+    func testPlayableExtensionRemuxesMP3Only() {
+        XCTAssertEqual(ListenChapterCache.playableExtension(sourceExtension: "mp3"), "m4a")
+        XCTAssertEqual(ListenChapterCache.playableExtension(sourceExtension: "m4a"), "m4a")
+        XCTAssertEqual(ListenChapterCache.playableExtension(sourceExtension: "flac"), "flac")
+        XCTAssertEqual(ListenChapterCache.playableExtension(sourceExtension: "wav"), "wav")
+    }
+
     func testEvictionNoneWhenUnderCap() {
         let files = [
             ListenChapterCache.CachedFileInfo(name: "a.mp3", size: 100, modified: Date()),

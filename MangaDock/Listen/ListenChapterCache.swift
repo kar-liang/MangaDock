@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// 章节音频本地缓存：把当前章（流）的文件下到本地再播。
@@ -56,6 +57,76 @@ enum ListenChapterCache {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?
             .int64Value ?? 0
         return size > 0 ? url : nil
+    }
+
+    // MARK: - 转封装（MP3 → M4A）
+
+    /// AVPlayer 对 MP3 的 seek 靠 Xing 索引估算字节位置，本地文件
+    /// 也一样偏（真机实测：拖进度后字幕时快时慢，连续播放正常）；
+    /// M4A 有逐样本表，seek 精确。MP3 缓存下好后转封装成 M4A 再播。
+    static func playableExtension(sourceExtension: String) -> String {
+        sourceExtension == "mp3" ? "m4a" : sourceExtension
+    }
+
+    static func remuxFailedMarkerURL(accountId: String, bookId: String,
+                                     streamIndex: Int) -> URL {
+        directory().appendingPathComponent(
+            fileName(accountId: accountId, bookId: bookId,
+                     streamIndex: streamIndex, fileExtension: "noremux"))
+    }
+
+    static func hasRemuxFailed(accountId: String, bookId: String, streamIndex: Int) -> Bool {
+        FileManager.default.fileExists(
+            atPath: remuxFailedMarkerURL(accountId: accountId, bookId: bookId,
+                                         streamIndex: streamIndex).path)
+    }
+
+    static func markRemuxFailed(accountId: String, bookId: String, streamIndex: Int) {
+        let url = remuxFailedMarkerURL(accountId: accountId, bookId: bookId,
+                                       streamIndex: streamIndex)
+        try? FileManager.default.createDirectory(at: directory(),
+                                                 withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: url.path, contents: Data())
+    }
+
+    /// 可直接拿去播的缓存文件：MP3 源要转封装后的 M4A（转封装
+    /// 失败时回退 MP3 本地播，总比远程准）；其他格式源文件即可。
+    static func playableFile(accountId: String, bookId: String,
+                             streamIndex: Int, sourceExtension: String) -> URL? {
+        if sourceExtension == "mp3" {
+            if let m4a = existingFile(accountId: accountId, bookId: bookId,
+                                      streamIndex: streamIndex, fileExtension: "m4a") {
+                return m4a
+            }
+            if hasRemuxFailed(accountId: accountId, bookId: bookId, streamIndex: streamIndex) {
+                return existingFile(accountId: accountId, bookId: bookId,
+                                    streamIndex: streamIndex, fileExtension: "mp3")
+            }
+            return nil
+        }
+        return existingFile(accountId: accountId, bookId: bookId,
+                            streamIndex: streamIndex, fileExtension: sourceExtension)
+    }
+
+    /// MP3 转封装 M4A：先试直通（不重编码，只建样本表，快且无损），
+    /// 不行再 AAC 重编码（有声书人声，码率足够听不出差别）。
+    static func remuxToM4A(source: URL, destination: URL) async -> Bool {
+        let asset = AVURLAsset(url: source)
+        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetAppleM4A] {
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset)
+            else { continue }
+            session.outputURL = destination
+            session.outputFileType = .m4a
+            await session.export()
+            if session.status == .completed {
+                let size = (try? FileManager.default
+                    .attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?
+                    .int64Value ?? 0
+                if size > 0 { return true }
+            }
+            try? FileManager.default.removeItem(at: destination)
+        }
+        return false
     }
 
     // MARK: - 淘汰
