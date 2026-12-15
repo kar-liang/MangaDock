@@ -816,14 +816,9 @@ struct ListenPlayerView: View {
                                   systemImage: "arrow.counterclockwise")
                         }
                     }
-                    Button {
-                        engine.setTranscodePreference(!engine.isTranscoded)
-                        pokeControls()
-                    } label: {
-                        Label(engine.isTranscoded
-                              ? "转码播放中（切回直链）"
-                              : "转码播放（跳转更准）",
-                              systemImage: "arrow.triangle.2.circlepath")
+                    if engine.isLocalFile {
+                        Label("本地缓存播放中（定位准确）",
+                              systemImage: "internaldrive")
                     }
                 }
             }
@@ -1177,7 +1172,11 @@ private struct ListenProgressSectionView: View {
                     .font(.caption2.weight(.semibold))
                 Text("第 \(engine.chapterIndex + 1)/\(engine.chapters.count) 章")
                     .font(.caption2.weight(.medium))
-                if engine.isTranscoded {
+                if engine.isLocalFile {
+                    Text("本地")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.green)
+                } else if engine.isTranscoded {
                     Text("转码")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)

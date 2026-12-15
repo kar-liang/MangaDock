@@ -378,6 +378,29 @@ final class ABSClient {
         URL(string: base.absoluteString + "/api/items/\(itemId)/cover?token=\(streamToken)")
     }
 
+    /// 把一条直链流的文件下载到本地（章节缓存用）。URL 自带 ?token=，
+    /// 下载任务直接用；校验 200 且非空才落盘，失败抛错不留半成品。
+    func downloadStream(url: URL, to destination: URL) async throws -> Int64 {
+        let (tempURL, response) = try await URLSession.shared.download(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw ABSError.http((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination.deletingLastPathComponent(),
+                               withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destination.path) {
+            try fm.removeItem(at: destination)
+        }
+        try fm.moveItem(at: tempURL, to: destination)
+        let size = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?
+            .int64Value ?? 0
+        guard size > 0 else {
+            try? fm.removeItem(at: destination)
+            throw ABSError.badResponse("缓存文件为空")
+        }
+        return size
+    }
+
     func streamURL(contentUrl: String) -> URL? {
         let separator = contentUrl.contains("?") ? "&" : "?"
         return URL(string: base.absoluteString + contentUrl + separator + "token=\(streamToken)")

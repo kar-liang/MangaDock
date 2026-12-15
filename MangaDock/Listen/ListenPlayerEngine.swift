@@ -68,40 +68,6 @@ struct ListenSnapshot: Codable {
     var totalDuration: Double
 }
 
-/// 按书记住「用转码播放」：直链 MP3 在远程跳转时播放器靠码率估算
-/// 落点，VBR 文件估算误差会让字幕与声音对不齐（连续播放不受影响）；
-/// HLS 转码按分片定位，落点准确。检测到估算不可靠时自动打开，
-/// 也可在字幕菜单里手动开关。
-enum ListenTranscodePreference {
-    private static let onKey = "mangadock.listen.transcodeBooks"
-    private static let offKey = "mangadock.listen.directBooks"
-
-    static func prefersTranscode(bookId: String) -> Bool {
-        let set = UserDefaults.standard.stringArray(forKey: onKey) ?? []
-        return set.contains(bookId)
-    }
-
-    /// 用户手动切回过直链：自动检测不再反复把他切回转码
-    static func hasExplicitDirectPreference(bookId: String) -> Bool {
-        let set = UserDefaults.standard.stringArray(forKey: offKey) ?? []
-        return set.contains(bookId)
-    }
-
-    static func setPrefersTranscode(_ value: Bool, bookId: String) {
-        var on = Set(UserDefaults.standard.stringArray(forKey: onKey) ?? [])
-        var off = Set(UserDefaults.standard.stringArray(forKey: offKey) ?? [])
-        if value {
-            on.insert(bookId)
-            off.remove(bookId)
-        } else {
-            on.remove(bookId)
-            off.insert(bookId)
-        }
-        UserDefaults.standard.set(Array(on), forKey: onKey)
-        UserDefaults.standard.set(Array(off), forKey: offKey)
-    }
-}
-
 @MainActor
 @Observable
 final class ListenPlayerEngine {
@@ -167,11 +133,13 @@ final class ListenPlayerEngine {
     @ObservationIgnored private var accountId: String?
     @ObservationIgnored private var streams: [ListenTrackStream] = []
     @ObservationIgnored private var loadedStreamIndex: Int?
-    @ObservationIgnored private var prefetched: (streamIndex: Int, item: AVPlayerItem)?
+    @ObservationIgnored private var prefetched: (streamIndex: Int, item: AVPlayerItem, isLocal: Bool)?
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var wantsPlayback = false
-    /// 直链 404 时已自动转码重试过（每本书只重试一次，防死循环）
-    @ObservationIgnored private var transcodeRetried = false
+    /// 当前 item 是否来自本地章节缓存（本地文件逐帧 seek，定位准确）
+    private(set) var isLocalFile = false
+    /// 正在下载的章节缓存任务，按流序号去重
+    @ObservationIgnored private var cacheTasks: [Int: Task<Void, Never>] = [:]
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored private var sessionActive = false
     @ObservationIgnored private var needsLoad = false
@@ -179,10 +147,6 @@ final class ListenPlayerEngine {
     /// 先记下，下次 play() 重建会话时按 explicitStart 原样用，
     /// 不走断点恢复的取大口径（否则点比断点靠前的行会被顶回断点）
     @ObservationIgnored private var pendingExplicitStart: Double?
-    /// 直链 seek 可靠性检测每会话只自动切一次转码，避免反复重建
-    @ObservationIgnored private var seekReliabilityRebuilt = false
-    /// 字幕触发的转码切换已请求过的书（会话建立前防重复重建）
-    @ObservationIgnored private var subtitleTranscodeRequestedFor: String?
     /// 起播诊断计时（item 未就绪期间）
     @ObservationIgnored private var bufferingDiagSince: Date?
     @ObservationIgnored private var lastBufferingDiag: Date?
@@ -292,10 +256,8 @@ final class ListenPlayerEngine {
     /// 否则按服务器断点续播。
     func play(book: ABSBookDetail, account: ABSAccountStore.Account,
               startChapter: Int? = nil, resumeOverride: Double? = nil,
-              explicitStart: Double? = nil,
-              forceTranscode: Bool = false) {
+              explicitStart: Double? = nil) {
         endCurrentBook()
-        if !forceTranscode { transcodeRetried = false }
         epoch += 1
         let myEpoch = epoch
         bookId = book.id
@@ -313,7 +275,6 @@ final class ListenPlayerEngine {
         wantsPlayback = true
         needsLoad = false
         pendingExplicitStart = nil
-        seekReliabilityRebuilt = false
         transcodeStallRetries = 0
         seekPendingSince = nil
         refreshEffectiveSpeed()
@@ -330,11 +291,13 @@ final class ListenPlayerEngine {
         Task { [weak self] in
             guard let self else { return }
             do {
+                // 不再主动请求转码：定位准确靠章节本地缓存（本地文件
+                // 逐帧 seek）。只有服务器对个别不支持的格式自行返回
+                // 转码流时才走 HLS，那条被动路径保留免得播不了。
                 let session = try await client.play(
                     itemId: book.id,
                     deviceId: self.accountStore.deviceId,
-                    forceTranscode: forceTranscode
-                        || ListenTranscodePreference.prefersTranscode(bookId: book.id))
+                    forceTranscode: false)
                 guard self.epoch == myEpoch, self.bookId == book.id else { return }
                 let serverProgress = try? await client.progress(itemId: book.id)
                 guard self.epoch == myEpoch, self.bookId == book.id else { return }
@@ -345,7 +308,8 @@ final class ListenPlayerEngine {
                 self.streams = session.audioTracks.sorted { $0.index < $1.index }.compactMap { track in
                     guard let url = client.streamURL(contentUrl: track.contentUrl) else { return nil }
                     return ListenTrackStream(index: track.index, startOffset: track.startOffset,
-                                             duration: track.duration, url: url)
+                                             duration: track.duration, url: url,
+                                             fileExtension: ListenChapterCache.fileExtension(forMimeType: track.mimeType))
                 }
                 guard !self.streams.isEmpty else {
                     self.failMessage("服务器没有返回可播的音频流")
@@ -417,6 +381,9 @@ final class ListenPlayerEngine {
         player.replaceCurrentItem(with: nil)
         loadedStreamIndex = nil
         prefetched = nil
+        isLocalFile = false
+        for task in cacheTasks.values { task.cancel() }
+        cacheTasks = [:]
         bookId = nil
         accountId = nil
         bookTitle = ""
@@ -626,6 +593,10 @@ final class ListenPlayerEngine {
         }
         lastSeekTargetGlobal = global
         if loadedStreamIndex == chapter.trackIndex, player.currentItem != nil {
+            // 本地缓存已下好但还在播远程 item：先切本地再定位
+            if !isLocalFile, cachedFileURL(for: stream) != nil {
+                swapToLocalFile(streamIndex: chapter.trackIndex)
+            }
             if player.currentItem?.status == .readyToPlay {
                 seekInternal(to: itemTime, thenPlay: autoplay)
             } else {
@@ -637,13 +608,21 @@ final class ListenPlayerEngine {
             let item: AVPlayerItem
             if let pre = prefetched, pre.streamIndex == chapter.trackIndex {
                 item = pre.item
+                isLocalFile = pre.isLocal
                 prefetched = nil
+            } else if let localURL = cachedFileURL(for: stream) {
+                item = AVPlayerItem(url: localURL)
+                isLocalFile = true
             } else {
                 item = makeItem(url: stream.url)
+                isLocalFile = false
             }
             attachItemObservers(item)
             player.replaceCurrentItem(with: item)
             loadedStreamIndex = chapter.trackIndex
+            if !isLocalFile {
+                ensureCached(streamIndex: chapter.trackIndex)
+            }
             if isTranscoded {
                 // 转码不等就绪、立刻定位：ABS 的转码从保存进度附近
                 // 开始生成分片，播放器若先拉第 0 段等就绪，服务器会
@@ -662,15 +641,26 @@ final class ListenPlayerEngine {
         maybePrefetchNextStream()
     }
 
-    /// 多文件书：提前把下一条流的 item 建好，章末切换不等网络。
+    /// 多文件书：提前把下一条流的 item 建好，章末切换不等网络；
+    /// 同时把下一条流的文件下进本地缓存，切过去直接本地播。
     private func maybePrefetchNextStream() {
-        guard settings.preloadNext, wantsPlayback, prefetched == nil,
+        guard settings.preloadNext, wantsPlayback,
               let chapter = currentChapter,
               chapter.trackIndex + 1 < streams.count else { return }
         let nextIndex = chapter.trackIndex + 1
-        let item = makeItem(url: streams[nextIndex].url)
+        ensureCached(streamIndex: nextIndex)
+        guard prefetched == nil else { return }
+        let item: AVPlayerItem
+        let isLocal: Bool
+        if let localURL = cachedFileURL(for: streams[nextIndex]) {
+            item = AVPlayerItem(url: localURL)
+            isLocal = true
+        } else {
+            item = makeItem(url: streams[nextIndex].url)
+            isLocal = false
+        }
         item.asset.loadValuesAsynchronously(forKeys: ["playable"]) {}
-        prefetched = (nextIndex, item)
+        prefetched = (nextIndex, item, isLocal)
     }
 
     /// 建播放 item：带 Authorization 头，HLS 分片请求才有鉴权
@@ -749,27 +739,17 @@ final class ListenPlayerEngine {
         }
     }
 
-    /// 直链 seek 可靠性检测：播放器对远程 MP3 的时长是按码率估算的，
-    /// 与服务器实测时长差得多，说明跳转落点也会按同一估算偏掉
-    /// （连续播放不受影响，点行/拖进度后字幕时快时慢）。检测到就
-    /// 自动切转码（HLS 按分片定位，落点准确）并按书记住。
+    /// 流时长核对只记日志：远程 MP3 的估算偏差是点行不准的成因，
+    /// 现在靠章节本地缓存解决（本地文件逐帧 seek），不再切转码。
     private func checkSeekReliability(_ item: AVPlayerItem) {
-        guard !isTranscoded, !seekReliabilityRebuilt,
-              let loadedStreamIndex, streams.indices.contains(loadedStreamIndex),
-              let bookId else { return }
+        guard !isTranscoded, !isLocalFile,
+              let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
+        else { return }
         let itemDuration = item.duration.seconds
         let streamDuration = streams[loadedStreamIndex].duration
         guard itemDuration.isFinite, itemDuration > 0, streamDuration > 0 else { return }
         let mismatch = abs(itemDuration - streamDuration)
         diag("listen", "流时长核对 播放器=\(Int(itemDuration))s 服务器=\(Int(streamDuration))s 差=\(Int(mismatch))s")
-        guard mismatch > max(3, streamDuration * 0.01) else { return }
-        guard !ListenTranscodePreference.hasExplicitDirectPreference(bookId: bookId)
-        else { return }
-        seekReliabilityRebuilt = true
-        ListenTranscodePreference.setPrefersTranscode(true, bookId: bookId)
-        statusMessage = "这本书的音频跳转定位不准，已切换转码播放"
-        diag("listen", "直链时长估算偏差过大，自动转码 《\(bookTitle)》", level: .warn)
-        rebuildSession(forceTranscode: true)
     }
 
     private func itemDidPlayToEnd() {
@@ -778,8 +758,7 @@ final class ListenPlayerEngine {
     }
 
     /// 播放失败统一处理：先把诊断细节记进日志（HTTP 状态码、脱敏地址、
-    /// 直链/转码、token 形态），直链 404 时自动转码重试一次，
-    /// 最后才给用户中文文案。
+    /// 直链/转码、token 形态），最后给用户中文文案。
     private func handlePlaybackFailure(item: AVPlayerItem, error: Error?, interrupted: Bool) {
         let nsError = error as NSError?
         let event = item.errorLog()?.events.last
@@ -795,15 +774,6 @@ final class ListenPlayerEngine {
             ?? "无"
         diag("listen", "\(interrupted ? "播放中断" : "播放器加载失败") 《\(bookTitle)》 \(streamText) \(isTranscoded ? "转码" : "直链") HTTP=\(statusCode.map(String.init) ?? "-") 域=\(nsError?.domain ?? "-") 码=\(nsError?.code ?? 0) \(event?.errorComment ?? "") 地址=\(uriText) token=\(client?.streamTokenDescription ?? "-") 位置=\(Int(position))s", level: .error)
 
-        // 直链 404：可能是代理拦 /file/ 路径，换 HLS 转码路径再试一次；
-        // 若是文件本体读不到，转码同样会 404，日志能区分
-        if notFound, !isTranscoded, !transcodeRetried {
-            transcodeRetried = true
-            statusMessage = "直链地址失效，正在尝试转码播放…"
-            diag("listen", "直链 404，自动转码重试 《\(bookTitle)》", level: .warn)
-            rebuildSession(forceTranscode: true)
-            return
-        }
         if interrupted, !notFound {
             failMessage("音频读取中断，请重试")
         } else {
@@ -816,53 +786,90 @@ final class ListenPlayerEngine {
     /// 有字幕的书直接切转码（HLS 按分片定位，落点准）并按书记住；
     /// 用户手动切回过直链的不再自动切。
     func setSubtitleAccuracyNeeded(_ needed: Bool) {
-        guard needed, let bookId, !isTranscoded else { return }
-        // 重建会话是异步的，isTranscoded 要等会话建立才变 true；
-        // 期间字幕任务可能重复触发，用标记挡住第二次重建
-        guard subtitleTranscodeRequestedFor != bookId else { return }
-        guard !ListenTranscodePreference.hasExplicitDirectPreference(bookId: bookId)
+        guard needed, !isTranscoded, !isLocalFile,
+              let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
         else { return }
-        subtitleTranscodeRequestedFor = bookId
-        ListenTranscodePreference.setPrefersTranscode(true, bookId: bookId)
-        statusMessage = "字幕同步需要准确定位，已切换转码播放"
-        diag("listen", "字幕已加载，切转码保证定位准确 《\(bookTitle)》", level: .warn)
-        rebuildSession(forceTranscode: true)
-    }
-
-    /// 手动开关转码（字幕菜单）：记住偏好并按当前位置重建会话
-    func setTranscodePreference(_ enabled: Bool) {
-        guard let bookId else { return }
-        ListenTranscodePreference.setPrefersTranscode(enabled, bookId: bookId)
-        if enabled != isTranscoded {
-            rebuildSession(forceTranscode: enabled)
+        let stream = streams[loadedStreamIndex]
+        if ListenChapterCache.isCacheable(duration: stream.duration) {
+            statusMessage = "字幕定位：本章缓存中，好了自动切本地播放"
+            diag("listen", "字幕已加载，缓存本章保证定位准确 《\(bookTitle)》", level: .warn)
+            ensureCached(streamIndex: loadedStreamIndex)
+        } else {
+            statusMessage = "单文件太长无法缓存，字幕定位可能有偏差"
+            diag("listen", "字幕已加载，但本流时长 \(Int(stream.duration))s 超过缓存上限 《\(bookTitle)》", level: .warn)
         }
     }
 
-    /// 关掉当前 session，按指定直链/转码重建并回到当前位置继续播。
-    private func rebuildSession(forceTranscode: Bool) {
-        guard let bookId, let accountId,
-              let account = accountStore.accounts.first(where: { $0.id == accountId })
-        else {
-            failMessage(ListenFailureDiagnostics.userMessage(notFound: true, transcoded: false))
-            return
-        }
-        let resumeAt = position
-        state = .loading
-        isBuffering = true
-        Task { [weak self] in
-            guard let self, let client = self.accountStore.client(for: account) else { return }
-            do {
-                let detail = try await client.item(id: bookId)
-                guard self.bookId == bookId else { return }
-                self.play(book: detail, account: account,
-                          explicitStart: resumeAt,
-                          forceTranscode: forceTranscode)
-            } catch {
-                guard self.bookId == bookId else { return }
-                diag("listen", "转码重试开书失败 \(error.localizedDescription)", level: .error)
-                self.failMessage(ListenFailureDiagnostics.userMessage(notFound: true, transcoded: true))
+    // MARK: - 章节本地缓存
+
+    private func cachedFileURL(for stream: ListenTrackStream) -> URL? {
+        guard let bookId, let accountId else { return nil }
+        return ListenChapterCache.existingFile(
+            accountId: accountId, bookId: bookId,
+            streamIndex: stream.index, fileExtension: stream.fileExtension)
+    }
+
+    private func cacheKeepSet() -> Set<String> {
+        guard let bookId, let accountId else { return [] }
+        var keep: Set<String> = []
+        for index in [loadedStreamIndex, loadedStreamIndex.map { $0 + 1 }] {
+            if let index, streams.indices.contains(index) {
+                keep.insert(ListenChapterCache.fileName(
+                    accountId: accountId, bookId: bookId,
+                    streamIndex: streams[index].index,
+                    fileExtension: streams[index].fileExtension))
             }
         }
+        return keep
+    }
+
+    /// 后台把一条流的文件下到本地缓存；下好且正在播这条流时
+    /// 在当前位置无缝切到本地文件（本地 seek 逐帧精确）。
+    private func ensureCached(streamIndex: Int) {
+        guard !isTranscoded, let bookId, let accountId, let client,
+              streams.indices.contains(streamIndex),
+              cacheTasks[streamIndex] == nil else { return }
+        let stream = streams[streamIndex]
+        guard ListenChapterCache.isCacheable(duration: stream.duration),
+              cachedFileURL(for: stream) == nil else { return }
+        let destination = ListenChapterCache.fileURL(
+            accountId: accountId, bookId: bookId,
+            streamIndex: stream.index, fileExtension: stream.fileExtension)
+        let myEpoch = epoch
+        diag("listen", "章节缓存开始 流\(streamIndex + 1)/\(streams.count)")
+        cacheTasks[streamIndex] = Task { [weak self] in
+            do {
+                let bytes = try await client.downloadStream(url: stream.url, to: destination)
+                guard let self, self.epoch == myEpoch else { return }
+                self.cacheTasks[streamIndex] = nil
+                diag("listen", "章节缓存完成 流\(streamIndex + 1) \(bytes / 1024)KB")
+                ListenChapterCache.evictIfNeeded(keeping: self.cacheKeepSet())
+                if self.loadedStreamIndex == streamIndex, !self.isLocalFile {
+                    self.swapToLocalFile(streamIndex: streamIndex)
+                }
+                self.maybePrefetchNextStream()
+            } catch {
+                guard let self, self.epoch == myEpoch else { return }
+                self.cacheTasks[streamIndex] = nil
+                diag("listen", "章节缓存失败 流\(streamIndex + 1)：\(error.localizedDescription)", level: .warn)
+            }
+        }
+    }
+
+    /// 把当前远程 item 换成本地缓存文件，位置不变。
+    private func swapToLocalFile(streamIndex: Int) {
+        guard streams.indices.contains(streamIndex),
+              let url = cachedFileURL(for: streams[streamIndex]) else { return }
+        let stream = streams[streamIndex]
+        let itemTime = ListenChapterMath.itemTime(global: position, trackStartOffset: stream.startOffset)
+        let item = AVPlayerItem(url: url)
+        attachItemObservers(item)
+        player.replaceCurrentItem(with: item)
+        loadedStreamIndex = streamIndex
+        isLocalFile = true
+        pendingGlobalStart = nil
+        seekInternal(to: itemTime, thenPlay: wantsPlayback)
+        diag("listen", "已切换本地缓存播放 流\(streamIndex + 1)")
     }
 
     // MARK: - 章末推进
