@@ -186,6 +186,16 @@ final class ListenPlayerEngine {
     /// 起播诊断计时（item 未就绪期间）
     @ObservationIgnored private var bufferingDiagSince: Date?
     @ObservationIgnored private var lastBufferingDiag: Date?
+    /// 卡住诊断的墙钟定时器：周期时间观察者只在播放推进时才触发，
+    /// 起播前卡住（item 未就绪、播放器没在播）时 tick 不跑，
+    /// 诊断必须靠独立定时器驱动，否则最需要日志的场景反而没日志
+    @ObservationIgnored private var stallDiagTimer: Timer?
+    /// seek 发出后完成回调还没回来时的起始时刻（就绪后 seek 卡住也要诊断）
+    @ObservationIgnored private var seekPendingSince: Date?
+    /// 转码 seek 卡住后重建 item 重试的次数（每会话上限 3 次防死循环）
+    @ObservationIgnored private var transcodeStallRetries = 0
+    /// seek 代次：重建重试后旧 seek 的完成回调晚到时不能清掉新 seek 的状态
+    @ObservationIgnored private var seekGeneration = 0
     @ObservationIgnored private var pendingGlobalStart: TimeInterval?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
@@ -209,6 +219,7 @@ final class ListenPlayerEngine {
     }
 
     deinit {
+        stallDiagTimer?.invalidate()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         statusObservation?.invalidate()
         timeControlObservation?.invalidate()
@@ -301,6 +312,8 @@ final class ListenPlayerEngine {
         needsLoad = false
         pendingExplicitStart = nil
         seekReliabilityRebuilt = false
+        transcodeStallRetries = 0
+        seekPendingSince = nil
         refreshEffectiveSpeed()
         updateNowPlaying()
 
@@ -392,6 +405,9 @@ final class ListenPlayerEngine {
 
     /// 停播并清空（删账号/切账号时用）。
     func stop() {
+        stallDiagTimer?.invalidate()
+        stallDiagTimer = nil
+        seekPendingSince = nil
         endCurrentBook()
         epoch += 1
         wantsPlayback = false
@@ -618,7 +634,17 @@ final class ListenPlayerEngine {
             attachItemObservers(item)
             player.replaceCurrentItem(with: item)
             loadedStreamIndex = chapter.trackIndex
-            pendingGlobalStart = global
+            if isTranscoded {
+                // 转码不等就绪、立刻定位：ABS 的转码从保存进度附近
+                // 开始生成分片，播放器若先拉第 0 段等就绪，服务器会
+                // 把转码重置回开头，随后 seek 到目标段又触发一次重置
+                // 并回 404，两次重置叠加就一直起不来。就绪前直接
+                // seek，播放器会先拉目标段，与服务器生成位置对齐
+                pendingGlobalStart = nil
+                seekInternal(to: itemTime, thenPlay: autoplay)
+            } else {
+                pendingGlobalStart = global
+            }
         }
         diag("listen", "切章 《\(bookTitle)》 第\(targetChapter + 1)章 \(chapter.title) 目标=\(Int(global))s 流内=\(Int(itemTime))s 流起点=\(Int(stream.startOffset))s \(isTranscoded ? "转码" : "直链")")
         saveSnapshot(force: true)
@@ -650,6 +676,7 @@ final class ListenPlayerEngine {
     }
 
     private func attachItemObservers(_ item: AVPlayerItem) {
+        startStallDiagTimer()
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.initial, .new]) {
             [weak self, weak item] _, _ in
@@ -692,6 +719,10 @@ final class ListenPlayerEngine {
         case .failed:
             handlePlaybackFailure(item: item, error: item.error, interrupted: false)
         case .readyToPlay:
+            let seekableEnd = item.seekableTimeRanges.last.map {
+                Self.safeIntSeconds(CMTimeRangeGetEnd($0.timeRangeValue).seconds)
+            } ?? -1
+            diag("listen", "播放器就绪 \(isTranscoded ? "转码" : "直链") 时长=\(Self.safeIntSeconds(item.duration.seconds))s 可seek到=\(seekableEnd)s")
             checkSeekReliability(item)
             if let pendingGlobalStart {
                 self.pendingGlobalStart = nil
@@ -859,13 +890,32 @@ final class ListenPlayerEngine {
 
     // MARK: - Tick
 
-    /// item 长时间没就绪时把播放器的错误日志摘出来写进运行日志：
+    /// 卡住诊断定时器（墙钟驱动）：周期时间观察者只在播放推进时
+    /// 触发，起播前卡住时 tick 不跑；就绪后 seek 卡住时 item 已
+    /// ready、旧诊断又直接返回。两种卡法都要靠这个定时器兜底。
+    private func startStallDiagTimer() {
+        stallDiagTimer?.invalidate()
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.diagnoseStallIfNeeded() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        stallDiagTimer = timer
+    }
+
+    /// 播放器长时间没推进时把状态与错误日志摘出来写进运行日志：
     /// HLS 起播失败时状态可能一直停在 unknown（不失败、不卡住），
+    /// 就绪后 seek 到未生成的分片也会一直等完成回调；两种情况
     /// 只有 errorLog 里有分片的 HTTP 状态（401 鉴权 / 404 分片
     /// 还没生成 / 超时），不摘出来无从下手。
-    private func diagnoseBufferingIfNeeded() {
-        guard let item = player.currentItem, item.status != .readyToPlay,
-              item.status != .failed else {
+    private func diagnoseStallIfNeeded() {
+        guard let item = player.currentItem, item.status != .failed else {
+            bufferingDiagSince = nil
+            return
+        }
+        let waitingForReady = item.status != .readyToPlay
+        let waitingForSeek = seekPendingSince != nil
+        guard waitingForReady || waitingForSeek else {
             bufferingDiagSince = nil
             return
         }
@@ -884,15 +934,44 @@ final class ListenPlayerEngine {
         let eventText = event.map {
             "HTTP=\($0.errorStatusCode) \($0.errorComment ?? "") 地址=\(ListenFailureDiagnostics.sanitized(URL(string: $0.uri ?? "") ?? URL(fileURLWithPath: "/")))"
         } ?? "无错误事件"
+        let seekableEnd = item.seekableTimeRanges.last.map {
+            Self.safeIntSeconds(CMTimeRangeGetEnd($0.timeRangeValue).seconds)
+        } ?? -1
+        let phase = waitingForSeek ? "等待seek完成" : "等待起播"
         diag("listen",
-             "等待起播 \(Int(now.timeIntervalSince(since)))s \(isTranscoded ? "转码" : "直链") 已载区间=\(item.loadedTimeRanges.count) \(eventText)",
+             "\(phase) \(Int(now.timeIntervalSince(since)))s \(isTranscoded ? "转码" : "直链") 状态=\(item.status.rawValue) 播放控制=\(player.timeControlStatus.rawValue) 当前=\(Self.safeIntSeconds(player.currentTime().seconds))s 可seek到=\(seekableEnd)s 已载区间=\(item.loadedTimeRanges.count) \(eventText)",
              level: .warn)
+        recoverTranscodeStallIfNeeded(item: item, waitingSince: since, now: now)
+    }
+
+    /// 转码 seek 卡住自愈：目标段还没生成时服务器先重置转码到
+    /// 目标附近、当次请求回 404，播放器对 404 分片的重试不一定
+    /// 能等到分片生成。卡住超 20 秒就重建 item 再 seek 一次——
+    /// 此时服务器已在目标附近生成，重拉大概率直接命中。
+    /// 每会话最多 3 次，超了就停在诊断日志上等人工看。
+    private func recoverTranscodeStallIfNeeded(item: AVPlayerItem, waitingSince: Date, now: Date) {
+        guard isTranscoded, seekPendingSince != nil,
+              now.timeIntervalSince(waitingSince) > 20,
+              transcodeStallRetries < 3,
+              let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
+        else { return }
+        transcodeStallRetries += 1
+        diag("listen", "转码seek卡住，重建播放重试 第\(transcodeStallRetries)次 目标=\(Int(position))s", level: .warn)
+        bufferingDiagSince = nil
+        seekPendingSince = nil
+        let stream = streams[loadedStreamIndex]
+        let newItem = makeItem(url: stream.url)
+        attachItemObservers(newItem)
+        player.replaceCurrentItem(with: newItem)
+        seekInternal(
+            to: ListenChapterMath.itemTime(global: position, trackStartOffset: stream.startOffset),
+            thenPlay: wantsPlayback)
     }
 
     private func tick() {
         sleepRemaining = sleepPolicy.remaining
         sleepWaitingForEnd = sleepPolicy.waitingForEnd
-        diagnoseBufferingIfNeeded()
+        diagnoseStallIfNeeded()
         guard let item = player.currentItem, item.status == .readyToPlay,
               let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
         else { return }
@@ -1017,19 +1096,32 @@ final class ListenPlayerEngine {
 
     // MARK: - 辅助
 
+    /// 秒数转 Int 的安全版：HLS 时长/可seek范围可能是 inf/NaN，
+    /// 直接 Int() 会崩，日志里统一记 -1
+    private static func safeIntSeconds(_ seconds: Double) -> Int {
+        seconds.isFinite ? Int(seconds) : -1
+    }
+
     private func seekInternal(to seconds: Double, thenPlay: Bool) {
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        seekGeneration += 1
+        let generation = seekGeneration
+        seekPendingSince = Date()
+        diag("listen", "seek 开始 目标=\(Int(seconds))s \(isTranscoded ? "转码" : "直链")")
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) {
-            [weak self] _ in
+            [weak self] finished in
             DispatchQueue.main.async {
                 guard let self else { return }
                 MainActor.assumeIsolated {
+                    guard self.seekGeneration == generation else { return }
+                    self.seekPendingSince = nil
                     // 落点偏差诊断：远程流 seek 偶有估算误差，
-                    // 偏差大时记日志区分是落点问题还是字幕时间轴问题
+                    // 偏差大时记日志区分是落点问题还是字幕时间轴问题；
+                    // finished=false 说明 seek 被打断/没真正落点
                     let landed = self.player.currentTime().seconds
-                    if landed.isFinite, abs(landed - seconds) > 1.5 {
-                        diag("listen", "seek 落点偏差 目标=\(Int(seconds))s 实际=\(Int(landed))s \(self.isTranscoded ? "转码" : "直链")", level: .warn)
-                    }
+                    if finished { self.transcodeStallRetries = 0 }
+                    diag("listen", "seek 完成=\(finished) 目标=\(Int(seconds))s 实际=\(landed.isFinite ? Int(landed) : -1)s \(self.isTranscoded ? "转码" : "直链")",
+                         level: finished && landed.isFinite && abs(landed - seconds) <= 1.5 ? .info : .warn)
                     if thenPlay, self.wantsPlayback {
                         self.activateSessionAndPlay()
                     }
