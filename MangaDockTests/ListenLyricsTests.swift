@@ -218,4 +218,95 @@ final class ListenLyricsTests: XCTestCase {
         XCTAssertEqual(lyrics.currentLineIndex(atGlobalPosition: 615), 1)
         XCTAssertNil(lyrics.currentLineIndex(atGlobalPosition: 100))
     }
+
+    // MARK: 逐字时间
+
+    func testParseASSKaraokeWords() {
+        let ass = """
+        Dialogue: 0,0:00:05.00,0:00:09.00,Default,,0,0,0,,{\\k50}爱{\\k30}你{\\k80}爱{\\k60}我
+        """
+        let lines = ListenLyricsParser.parse(text: ass, ext: "ass")
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertEqual(lines[0].text, "爱你爱我")
+        let words = try? XCTUnwrap(lines[0].words)
+        XCTAssertEqual(words?.count, 4)
+        XCTAssertEqual(words?[0].start ?? -1, 0, accuracy: 0.001)
+        XCTAssertEqual(words?[1].start ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(words?[2].start ?? -1, 0.8, accuracy: 0.001)
+        XCTAssertEqual(words?[3].start ?? -1, 1.6, accuracy: 0.001)
+    }
+
+    func testParseVTTInlineWords() {
+        let vtt = """
+        WEBVTT
+
+        00:00:05.000 --> 00:00:09.000
+        爱你 <00:00:06.500>爱我
+        """
+        let lines = ListenLyricsParser.parse(text: vtt, ext: "vtt")
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertEqual(lines[0].text, "爱你 爱我")
+        XCTAssertEqual(lines[0].words?.count, 2)
+        XCTAssertEqual(lines[0].words?[1].start ?? -1, 1.5, accuracy: 0.001)
+    }
+
+    func testParseLRCInlineWords() {
+        let lrc = "[00:05.00]爱<00:05.50>你<00:06.00>爱我"
+        let lines = ListenLyricsParser.parse(text: lrc, ext: "lrc")
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertEqual(lines[0].text, "爱你爱我")
+        XCTAssertEqual(lines[0].words?.count, 3)
+        XCTAssertEqual(lines[0].words?[2].start ?? -1, 1.0, accuracy: 0.001)
+    }
+
+    func testParseNoWordsLeavesNil() {
+        let srt = """
+        1
+        00:00:05,000 --> 00:00:09,000
+        普通一行
+        """
+        let lines = ListenLyricsParser.parse(text: srt, ext: "srt")
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertNil(lines[0].words)
+    }
+
+    func testWordBrightnessSynthesized() {
+        let line = LyricLine(time: 0, text: "爱你爱我")
+        let before = ListenLyricWordProgress.brightness(
+            line: line, lineTime: -1, duration: 4)
+        XCTAssertEqual(before, [0, 0, 0, 0])
+        let after = ListenLyricWordProgress.brightness(
+            line: line, lineTime: 5, duration: 4)
+        XCTAssertEqual(after, [1, 1, 1, 1])
+        let middle = ListenLyricWordProgress.brightness(
+            line: line, lineTime: 2, duration: 4)
+        XCTAssertEqual(middle[0], 1)
+        XCTAssertEqual(middle[1], 1)
+        XCTAssertTrue(middle[2] > 0 && middle[2] < 1)
+        XCTAssertEqual(middle[3], 0)
+    }
+
+    func testWordBrightnessWithRealWords() {
+        // 第二个词在 3 秒才开始：2.8 秒时第一词已亮、第二词未亮
+        let line = LyricLine(time: 0, text: "爱你爱我", words: [
+            LyricWord(start: 0, text: "爱你"),
+            LyricWord(start: 3, text: "爱我"),
+        ])
+        let values = ListenLyricWordProgress.brightness(
+            line: line, lineTime: 2.8, duration: 4)
+        XCTAssertEqual(values[0], 1)
+        XCTAssertEqual(values[1], 1)
+        XCTAssertEqual(values[2], 0)
+        XCTAssertEqual(values[3], 0)
+    }
+
+    func testEffectiveDurationCapsLongGap() {
+        let line = LyricLine(time: 0, text: "爱你爱我")  // 估算约 1.2 秒
+        let duration = ListenLyricWordProgress.effectiveDuration(
+            line: line, nextStart: 30)
+        XCTAssertEqual(duration, 1.2 * 1.3, accuracy: 0.01)
+        let tight = ListenLyricWordProgress.effectiveDuration(
+            line: line, nextStart: 0.8)
+        XCTAssertEqual(tight, 0.8, accuracy: 0.001)
+    }
 }

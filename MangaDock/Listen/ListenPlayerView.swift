@@ -339,7 +339,7 @@ private struct ListenAirPlayRoutePicker: UIViewRepresentable {
 /// 播放页的飞行封面：独立成 Equatable 子视图，引擎每秒数次的进度
 /// 刷新不会重跑它的 body，缩放动画不被打断。阴影在 scaleEffect
 /// 之前，栅格化一次后随图面变换；两条动画分别由 isPlaying 与
-/// showChapters 触发（后者排在外层，两者同帧变化时以章节 morph 为准）。
+/// minimized 触发（后者排在外层，两者同帧变化时以小图 morph 为准）。
 private struct ListenFlyingCover: View, Equatable {
     let accountId: String
     let bookId: String
@@ -348,7 +348,8 @@ private struct ListenFlyingCover: View, Equatable {
     let scale: CGFloat
     let center: CGPoint
     let isPlaying: Bool
-    let showChapters: Bool
+    /// 章节列表或字幕模式下封面缩到左上角小图
+    let minimized: Bool
 
     var body: some View {
         ListenCoverImage(accountId: accountId, bookId: bookId,
@@ -361,7 +362,7 @@ private struct ListenFlyingCover: View, Equatable {
                        ? .spring(response: 0.42, dampingFraction: 0.78)
                        : .spring(response: 0.45, dampingFraction: 0.9),
                        value: isPlaying)
-            .animation(.smooth(duration: 0.30), value: showChapters)
+            .animation(.smooth(duration: 0.30), value: minimized)
             .allowsHitTesting(false)
     }
 }
@@ -375,14 +376,21 @@ struct ListenPlayerView: View {
 
     @State private var panel: Panel?
     @State private var showChapters = false
+    @State private var showLyrics = false
     @State private var bigFullFrame = CGRect.zero
     @State private var thumbFrame = CGRect.zero
     @State private var scrubbing = false
     @State private var scrubPosition: Double = 0
     @State private var extractor = ListenCoverColorExtractor()
+    @StateObject private var lyricsLoader = ListenLyricsLoader()
+    @State private var controlsVisible = true
+    @State private var controlsHideTask: Task<Void, Never>?
+
+    /// 封面缩到左上角小图的模式：章节列表或字幕（Apple Music 式）
+    private var coverMinimized: Bool { showChapters || showLyrics }
 
     private enum Panel: String, Identifiable {
-        case speed, sleep, lyrics
+        case speed, sleep
         var id: String { rawValue }
     }
 
@@ -393,8 +401,36 @@ struct ListenPlayerView: View {
                     switch panel {
                     case .speed: ListenSpeedPanel()
                     case .sleep: ListenSleepPanel()
-                    case .lyrics: ListenLyricsView()
                     }
+                }
+                .task(id: showLyrics
+                      ? "\(engine.bookId ?? "")|\(engine.currentTrackIndex)"
+                      : "off") {
+                    guard showLyrics, let bookId = engine.bookId,
+                          let accountId = engine.currentAccountId else { return }
+                    await lyricsLoader.load(
+                        bookId: bookId, accountId: accountId,
+                        trackIndex: engine.currentTrackIndex,
+                        trackStartOffset: engine.currentTrackStartOffset)
+                }
+                .onChange(of: showLyrics) { _, open in
+                    if open {
+                        pokeControls()
+                    } else {
+                        controlsHideTask?.cancel()
+                        controlsVisible = true
+                    }
+                }
+                .onChange(of: engine.isPlaying) { _, playing in
+                    if playing {
+                        scheduleControlsHide()
+                    } else {
+                        controlsHideTask?.cancel()
+                        controlsVisible = true
+                    }
+                }
+                .onChange(of: engine.errorMessage) { _, message in
+                    if message != nil { pokeControls() }
                 }
                 .onAppear {
                     extractor.update(accountId: engine.currentAccountId ?? "",
@@ -406,8 +442,26 @@ struct ListenPlayerView: View {
                                      bookId: engine.bookId, url: engine.coverURL)
                 }
                 .onDisappear {
+                    controlsHideTask?.cancel()
                     engine.deactivateSessionIfPaused()
                 }
+        }
+    }
+
+    /// 字幕模式下控制区 4 秒无交互自动淡出（Apple Music 式），
+    /// 点字幕区任意处唤回；暂停时不隐藏，免得找不到播放键
+    private func pokeControls() {
+        controlsVisible = true
+        scheduleControlsHide()
+    }
+
+    private func scheduleControlsHide() {
+        controlsHideTask?.cancel()
+        guard showLyrics else { return }
+        controlsHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, showLyrics, engine.isPlaying else { return }
+            controlsVisible = false
         }
     }
 
@@ -525,13 +579,67 @@ struct ListenPlayerView: View {
                                value: showChapters)
                     .allowsHitTesting(showChapters)
                     .accessibilityHidden(!showChapters)
+                lyricsLayer
+                    .opacity(showLyrics ? 1 : 0)
+                    .animation(showLyrics ? Self.queueListEntrance
+                                          : Self.queueListExit,
+                               value: showLyrics)
+                    .allowsHitTesting(showLyrics)
+                    .accessibilityHidden(!showLyrics)
                 flyingCover(zoneWidth: width, zoneHeight: height, side: side)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .coordinateSpace(name: Self.coverZoneSpace)
-            titleRow
+            .simultaneousGesture(TapGesture().onEnded { pokeControls() })
+            // 字幕模式标题已在头部小图旁，底部标题行让位给字幕区
+            if !showLyrics {
+                titleRow
+            }
         }
         .frame(height: height)
+        .animation(.smooth(duration: 0.3), value: showLyrics)
+    }
+
+    /// 字幕层：头部与章节列表同口径（72pt 小图占位量 thumbFrame，
+    /// 封面飞过来正好落位），下方字幕列表占满封面区
+    private var lyricsLayer: some View {
+        VStack(spacing: 0) {
+            lyricsHeader
+            ListenLyricsListView(loader: lyricsLoader) { pokeControls() }
+        }
+    }
+
+    private var lyricsHeader: some View {
+        HStack(spacing: 12) {
+            thumbPlaceholder
+            VStack(alignment: .leading, spacing: 2) {
+                Text(engine.bookTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(engine.currentChapter?.title ?? engine.author)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+            }
+            Spacer()
+            overflowMenu
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    /// 章节/字幕头部共用的封面落点占位：量出 thumbFrame 供飞行封面定位
+    private var thumbPlaceholder: some View {
+        Color.clear
+            .frame(width: 72, height: 72)
+            .onGeometryChange(for: CGRect.self, of: { proxy in
+                proxy.frame(in: .named(Self.coverZoneSpace))
+            }) { frame in
+                if Self.frameChanged(thumbFrame, frame) {
+                    thumbFrame = frame
+                }
+            }
     }
 
     private var controlBlock: some View {
@@ -550,6 +658,9 @@ struct ListenPlayerView: View {
                 .frame(height: Layout.bottomRowHeight)
         }
         .padding(.bottom, Layout.bottomPadding)
+        .opacity(controlsVisible ? 1 : 0)
+        .allowsHitTesting(controlsVisible)
+        .animation(.easeInOut(duration: 0.35), value: controlsVisible)
         .overlay(alignment: .top) {
             if engine.errorMessage != nil || engine.statusMessage != nil {
                 statusArea
@@ -563,7 +674,7 @@ struct ListenPlayerView: View {
 
     /// 封面缩放只走 scaleEffect（固定尺寸图面），不动画 frame：
     /// 改 frame 会让图片每帧重新排版采样（Yuan 2026-12-14 录屏反馈）。
-    /// 目标缩放直接由 isPlaying / showChapters 在同一次渲染里推导，
+    /// 目标缩放直接由 isPlaying / coverMinimized 在同一次渲染里推导，
     /// 不再经 onChange 写状态——旧写法状态写入与动画触发不在同一事务，
     /// 时而动画时而直接跳变（3.11 真机反馈「有时候放大不顺、
     /// 有时候缩小不顺」）。阴影固定在缩放之前，栅格化一次后随图面
@@ -571,9 +682,9 @@ struct ListenPlayerView: View {
     private func flyingCover(zoneWidth: CGFloat, zoneHeight: CGFloat,
                              side: CGFloat) -> some View {
         let thumbScale = (thumbFrame.width > 0 ? thumbFrame.width : 72) / side
-        let scale = showChapters ? thumbScale : (engine.isPlaying ? 1 : 0.74)
+        let scale = coverMinimized ? thumbScale : (engine.isPlaying ? 1 : 0.74)
         let center: CGPoint = {
-            if showChapters {
+            if coverMinimized {
                 return thumbFrame.width > 0
                     ? CGPoint(x: thumbFrame.midX, y: thumbFrame.midY)
                     : CGPoint(x: 36, y: 48)
@@ -590,7 +701,7 @@ struct ListenPlayerView: View {
             scale: scale,
             center: center,
             isPlaying: engine.isPlaying,
-            showChapters: showChapters)
+            minimized: coverMinimized)
     }
 
     // MARK: 标题行
@@ -678,15 +789,7 @@ struct ListenPlayerView: View {
 
     private var chapterHeader: some View {
         HStack(spacing: 12) {
-            Color.clear
-                .frame(width: 72, height: 72)
-                .onGeometryChange(for: CGRect.self, of: { proxy in
-                    proxy.frame(in: .named(Self.coverZoneSpace))
-                }) { frame in
-                    if Self.frameChanged(thumbFrame, frame) {
-                        thumbFrame = frame
-                    }
-                }
+            thumbPlaceholder
             VStack(alignment: .leading, spacing: 2) {
                 Text(engine.bookTitle)
                     .font(.subheadline.weight(.semibold))
@@ -860,11 +963,9 @@ struct ListenPlayerView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 0) {
-            // 左下角改字幕（歌词）入口；定时关闭在右上角「···」菜单里
-            bareIconButton(systemImage: "text.bubble",
-                           label: "字幕") {
-                panel = .lyrics
-            }
+            // 左下角字幕开关：封面飞左上角、字幕占满封面区；
+            // 定时关闭在右上角「···」菜单里
+            lyricsButton
             Spacer()
             ListenAirPlayRoutePicker()
                 .frame(width: 44, height: 44)
@@ -874,22 +975,35 @@ struct ListenPlayerView: View {
         .padding(.horizontal, 10)
     }
 
-    private func bareIconButton(systemImage: String, label: String,
-                                action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+    private var lyricsButton: some View {
+        Button {
+            showLyrics.toggle()
+            if showLyrics { showChapters = false }
+            pokeControls()
+        } label: {
+            if showLyrics {
+                Image(systemName: "text.bubble.fill")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(.black)
+                    .frame(width: 44, height: 44)
+                    .background(Circle().fill(Color.white))
+            } else {
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .accessibilityLabel("字幕")
     }
 
     private var chaptersButton: some View {
         Button {
             showChapters.toggle()
+            if showChapters { showLyrics = false }
+            pokeControls()
         } label: {
             if showChapters {
                 Image(systemName: "list.bullet")
