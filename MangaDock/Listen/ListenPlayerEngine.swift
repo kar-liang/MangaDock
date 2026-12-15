@@ -181,6 +181,11 @@ final class ListenPlayerEngine {
     @ObservationIgnored private var pendingExplicitStart: Double?
     /// 直链 seek 可靠性检测每会话只自动切一次转码，避免反复重建
     @ObservationIgnored private var seekReliabilityRebuilt = false
+    /// 字幕触发的转码切换已请求过的书（会话建立前防重复重建）
+    @ObservationIgnored private var subtitleTranscodeRequestedFor: String?
+    /// 起播诊断计时（item 未就绪期间）
+    @ObservationIgnored private var bufferingDiagSince: Date?
+    @ObservationIgnored private var lastBufferingDiag: Date?
     @ObservationIgnored private var pendingGlobalStart: TimeInterval?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
@@ -771,8 +776,12 @@ final class ListenPlayerEngine {
     /// 用户手动切回过直链的不再自动切。
     func setSubtitleAccuracyNeeded(_ needed: Bool) {
         guard needed, let bookId, !isTranscoded else { return }
+        // 重建会话是异步的，isTranscoded 要等会话建立才变 true；
+        // 期间字幕任务可能重复触发，用标记挡住第二次重建
+        guard subtitleTranscodeRequestedFor != bookId else { return }
         guard !ListenTranscodePreference.hasExplicitDirectPreference(bookId: bookId)
         else { return }
+        subtitleTranscodeRequestedFor = bookId
         ListenTranscodePreference.setPrefersTranscode(true, bookId: bookId)
         statusMessage = "字幕同步需要准确定位，已切换转码播放"
         diag("listen", "字幕已加载，切转码保证定位准确 《\(bookTitle)》", level: .warn)
@@ -850,9 +859,40 @@ final class ListenPlayerEngine {
 
     // MARK: - Tick
 
+    /// item 长时间没就绪时把播放器的错误日志摘出来写进运行日志：
+    /// HLS 起播失败时状态可能一直停在 unknown（不失败、不卡住），
+    /// 只有 errorLog 里有分片的 HTTP 状态（401 鉴权 / 404 分片
+    /// 还没生成 / 超时），不摘出来无从下手。
+    private func diagnoseBufferingIfNeeded() {
+        guard let item = player.currentItem, item.status != .readyToPlay,
+              item.status != .failed else {
+            bufferingDiagSince = nil
+            return
+        }
+        let now = Date()
+        if bufferingDiagSince == nil {
+            bufferingDiagSince = now
+            lastBufferingDiag = now
+            return
+        }
+        guard let since = bufferingDiagSince,
+              now.timeIntervalSince(since) > 8,
+              let last = lastBufferingDiag,
+              now.timeIntervalSince(last) > 8 else { return }
+        lastBufferingDiag = now
+        let event = item.errorLog()?.events.last
+        let eventText = event.map {
+            "HTTP=\($0.errorStatusCode) \($0.errorComment ?? "") 地址=\(ListenFailureDiagnostics.sanitized(URL(string: $0.uri ?? "") ?? URL(fileURLWithPath: "/")))"
+        } ?? "无错误事件"
+        diag("listen",
+             "等待起播 \(Int(now.timeIntervalSince(since)))s \(isTranscoded ? "转码" : "直链") 已载区间=\(item.loadedTimeRanges.count) \(eventText)",
+             level: .warn)
+    }
+
     private func tick() {
         sleepRemaining = sleepPolicy.remaining
         sleepWaitingForEnd = sleepPolicy.waitingForEnd
+        diagnoseBufferingIfNeeded()
         guard let item = player.currentItem, item.status == .readyToPlay,
               let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
         else { return }
