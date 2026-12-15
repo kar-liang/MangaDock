@@ -990,23 +990,19 @@ struct ListenLyricsListView: View {
         }
     }
 
-    /// 目标行的新鲜帧：超过 0.35 秒没更新的帧视为行已被回收，
-    /// 不拿旧帧判对齐（3.29 复查发现的假对齐风险）
+    /// 目标行的帧：行被回收时 onDisappear 已清帧，缓存里有帧
+    /// 即行在场（3.31 起非懒加载行不回收；旧版 0.35 秒过期
+    /// 会在视图停稳后误报「目标行未实现」，已去掉）
     private func freshFrame(of target: String) -> CGRect? {
-        let entry: (frame: CGRect, at: Date)?
         if target.hasPrefix("interlude-"),
            let index = Int(target.dropFirst("interlude-".count)) {
-            entry = frameCache.interludes[index]
-        } else if target.hasPrefix("line-"),
-                  let index = Int(target.dropFirst("line-".count)) {
-            entry = frameCache.lines[index]
-        } else {
-            entry = nil
+            return frameCache.interludes[index]?.frame
         }
-        guard let entry, Date().timeIntervalSince(entry.at) <= 0.35 else {
-            return nil
+        if target.hasPrefix("line-"),
+           let index = Int(target.dropFirst("line-".count)) {
+            return frameCache.lines[index]?.frame
         }
-        return entry.frame
+        return nil
     }
 
     /// 目标行锚点与焦点锚点的偏差（pt）；目标行还没实现时返回 nil

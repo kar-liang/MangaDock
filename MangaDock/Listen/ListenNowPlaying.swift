@@ -54,25 +54,11 @@ final class ListenNowPlayingController {
             self?.dispatch { $0.onSeek?(position) }
             return .success
         }
-        // 有声书锁屏要 ±15/30 秒：耳机双击/三击常映射到 skip 命令
-        commandCenter.skipForwardCommand.preferredIntervals = [15, 30]
-        commandCenter.skipBackwardCommand.preferredIntervals = [15, 30]
-        commandCenter.skipForwardCommand.addTarget { [weak self] event in
-            guard let event = event as? MPSkipIntervalCommandEvent else {
-                return .commandFailed
-            }
-            let interval = event.interval
-            self?.dispatch { $0.onSkip?(interval) }
-            return .success
-        }
-        commandCenter.skipBackwardCommand.addTarget { [weak self] event in
-            guard let event = event as? MPSkipIntervalCommandEvent else {
-                return .commandFailed
-            }
-            let interval = event.interval
-            self?.dispatch { $0.onSkip?(-interval) }
-            return .success
-        }
+        // 锁屏/控制中心的左右按钮用上一集/下一集（Yuan 2026-12-15
+        // 定）：skip 命令一旦启用系统就显示 ±15 秒按钮并盖掉切章
+        // 按钮，所以 skip 命令保持禁用，只用 next/previousTrack
+        commandCenter.skipForwardCommand.isEnabled = false
+        commandCenter.skipBackwardCommand.isEnabled = false
         commandCenter.changePlaybackRateCommand.supportedPlaybackRates =
             [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as [NSNumber]
         commandCenter.changePlaybackRateCommand.addTarget { [weak self] event in
@@ -97,8 +83,6 @@ final class ListenNowPlayingController {
         commandCenter.nextTrackCommand.isEnabled = canNext
         commandCenter.previousTrackCommand.isEnabled = canPrevious
         commandCenter.changePlaybackRateCommand.isEnabled = bookId != nil
-        commandCenter.skipForwardCommand.isEnabled = bookId != nil
-        commandCenter.skipBackwardCommand.isEnabled = bookId != nil
 
         guard let bookId else {
             clear()
