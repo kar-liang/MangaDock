@@ -3,6 +3,10 @@
 > 每次发版**只改这里**（在顶部加一节），CI 会把最新一节写进 Release 说明，
 > QQ 通知也从这里取。格式固定：`## 版本 (build N)` + `-` 列表。
 
+## 3.28 (build 164)
+
+- **字幕滚动改用 scrollPosition 按行定位**：3.27 真机 7 次拖进度只有 2 次字幕跳了——日志里每次定位都触发了，是 ScrollViewReader.scrollTo 对 LazyVStack 未实现行远跳不可靠。改用系统 scrollPosition(id:) 驱动，远跳由框架实现目标行；seek 落地时目标行未实现则放开重驱动
+
 ## 3.27 (build 163)
 
 - **修起播 seek 被 KSPlayer 静默丢弃**：就绪回调时源还没进入可 seek 状态，纠正 seek 被丢、位置冻住（真机日志实锤 17 秒）。改为就绪先起播、帧时钟接管后复核落点补 seek，并加 seek 回调看门狗；切流时作废旧 seek 状态；音频会话改回 spokenAudio 口径；seek 落点日志改播放后复核（旧「实际」是预置时钟，不能当落点证据）

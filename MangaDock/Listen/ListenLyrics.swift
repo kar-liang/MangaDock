@@ -723,6 +723,11 @@ struct ListenLyricsListView: View {
     @State private var following = true
     @State private var resumeTask: Task<Void, Never>?
     @State private var rowHeights: [Int: CGFloat] = [:]
+    /// scrollPosition 驱动的目标行：ScrollViewReader.scrollTo 对
+    /// LazyVStack 未实现行远跳不可靠（3.27 真机：7 次拖进度只跳了
+    /// 2 次，日志里 scrollTo 每次都调用了），改用系统 scrollPosition
+    /// 按 id 定位，远跳由框架负责实现目标行
+    @State private var scrollTargetID: String?
 
     private let lineSpacing: CGFloat = 28
     private let focusPosition: CGFloat = 0.30
@@ -777,7 +782,6 @@ struct ListenLyricsListView: View {
             return "line-\(currentIndex ?? 0)"
         }()
         return GeometryReader { geo in
-            ScrollViewReader { proxy in
                 ZStack(alignment: .bottom) {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: lineSpacing) {
@@ -796,7 +800,10 @@ struct ListenLyricsListView: View {
                             Color.clear.frame(height: geo.size.height * (1 - focusPosition))
                         }
                         .padding(.horizontal, 28)
+                        .scrollTargetLayout()
                     }
+                    .scrollPosition(id: $scrollTargetID,
+                                    anchor: UnitPoint(x: 0.5, y: focusPosition))
                     .scrollIndicators(.hidden)
                     .mask {
                         LinearGradient(
@@ -821,20 +828,7 @@ struct ListenLyricsListView: View {
                     .onChange(of: targetID) { _, target in
                         guard following else { return }
                         withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                            proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
-                        }
-                        // 远距离跳转时懒加载行高未测准，第一次滚动可能落偏；
-                        // 等行实现后再补滚一次对齐（2026-12-15 反馈拖进度后定位不到）
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(0.4))
-                            guard following else { return }
-                            let currentTarget = lyrics.activeInterludeIndex(at: displayPosition)
-                                .map { "interlude-\($0)" }
-                                ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
-                            guard currentTarget == target else { return }
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
-                            }
+                            scrollTargetID = target
                         }
                     }
                     // 位置大跳变（拖进度/点行/切章）立即恢复跟随并定位，
@@ -855,44 +849,54 @@ struct ListenLyricsListView: View {
                             ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
                         diag("listen", "歌词定位 seekSerial=\(engine.seekSerial) 目标行=\(target) 位置=\(Int(displayPosition))s")
                         withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                            proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                            scrollTargetID = target
                         }
                     }
-                    // seek 落地后补定位一次：远距离跳转时懒加载行高
-                    // 未测准，第一次滚动可能落偏，落地时行已实现
+                    // seek 落地后补定位一次：目标行还没实现时先放开
+                    // scrollPosition 再重新驱动，逼框架实现目标行
                     .onChange(of: engine.seekLandedSerial) { _, _ in
                         guard following else { return }
                         let target = lyrics.activeInterludeIndex(at: displayPosition)
                             .map { "interlude-\($0)" }
                             ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                        let targetIndex = lyrics.currentLineIndex(at: displayPosition) ?? 0
+                        if rowHeights[targetIndex] != nil {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollTargetID = target
+                            }
+                        } else {
+                            scrollTargetID = nil
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(60))
+                                guard following else { return }
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    scrollTargetID = target
+                                }
+                            }
                         }
                     }
                     .onChange(of: following) { _, isFollowing in
                         guard isFollowing else { return }
                         withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                            proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                            scrollTargetID = targetID
                         }
                     }
                     // 控制区隐藏/唤回时视口高度变化，当前行重新对齐焦点
                     .onChange(of: geo.size.height) { _, _ in
                         guard following else { return }
                         withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                            scrollTargetID = targetID
                         }
                     }
                     .task {
-                        proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                        scrollTargetID = targetID
                     }
-                    bottomOverlay(lyrics: lyrics, targetID: targetID, proxy: proxy)
+                    bottomOverlay(lyrics: lyrics, targetID: targetID)
                 }
-            }
         }
     }
 
-    private func bottomOverlay(lyrics: LoadedLyrics, targetID: String,
-                               proxy: ScrollViewProxy) -> some View {
+    private func bottomOverlay(lyrics: LoadedLyrics, targetID: String) -> some View {
         // 只留「回到当前行」：字幕文件名不显示（Yuan 2026-12-15 定）
         Group {
             if !following, lyrics.isTimed {
@@ -900,7 +904,7 @@ struct ListenLyricsListView: View {
                     following = true
                     onInteract()
                     withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                        proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                        scrollTargetID = targetID
                     }
                 } label: {
                     Label("回到当前行", systemImage: "arrow.down.to.line")
