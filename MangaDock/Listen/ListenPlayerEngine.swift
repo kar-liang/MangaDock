@@ -196,6 +196,8 @@ final class ListenPlayerEngine {
     @ObservationIgnored private var transcodeStallRetries = 0
     /// seek 代次：重建重试后旧 seek 的完成回调晚到时不能清掉新 seek 的状态
     @ObservationIgnored private var seekGeneration = 0
+    /// 最近一次 loadChapter 的落点（全书秒），同落点 seek 在飞时去重
+    @ObservationIgnored private var lastSeekTargetGlobal: Double = -1
     @ObservationIgnored private var pendingGlobalStart: TimeInterval?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
@@ -615,6 +617,14 @@ final class ListenPlayerEngine {
 
         let stream = streams[chapter.trackIndex]
         let itemTime = ListenChapterMath.itemTime(global: global, trackStartOffset: stream.startOffset)
+        // 同一落点的 seek 还在飞时不重复发：边界抖动或连点会让
+        // loadChapter 以同一目标连环触发，每次重发 seek 都打断
+        // 上一次、服务器也跟着反复重置转码（3.20 seek 风暴的放大器）
+        if loadedStreamIndex == chapter.trackIndex, player.currentItem != nil,
+           seekPendingSince != nil, abs(global - lastSeekTargetGlobal) < 0.5 {
+            return
+        }
+        lastSeekTargetGlobal = global
         if loadedStreamIndex == chapter.trackIndex, player.currentItem != nil {
             if player.currentItem?.status == .readyToPlay {
                 seekInternal(to: itemTime, thenPlay: autoplay)
@@ -988,17 +998,28 @@ final class ListenPlayerEngine {
 
         // 章节边界：单文件书靠这里推进（流不会自己播完）；
         // 多文件书章末与流末重合，item 播完通知也会到，靠 handled 标记防重复。
+        // 必须已在本章内推进超过 1 秒才算到章末：seek 恰好落在章首时
+        // 报告时间会在边界两侧抖动（3000.0 落点报 2999.9x），不加这条
+        // 会被误判成上一章播完、反复重载本章形成 seek 风暴（3.20 实测）。
         if let chapter = currentChapter, wantsPlayback,
+           global > chapter.start + 1.0,
            global >= min(chapter.end, stream.endOffset) - 0.25,
            chapterEndHandledFor != chapter.index {
             handleChapterEnd()
             return
         }
-        // 手动 seek 后跨章：同步章节下标
+        // 手动 seek 后跨章：同步章节下标。边界 0.5 秒内不翻章，
+        // 同样防落点抖动让章节下标来回翻、连带清掉 handled 标记。
         let actualChapter = ListenChapterMath.chapterIndex(forGlobalTime: global, chapters: chapters)
-        if actualChapter != chapterIndex {
-            chapterIndex = actualChapter
-            chapterEndHandledFor = nil
+        if actualChapter != chapterIndex, chapters.indices.contains(actualChapter),
+           chapters.indices.contains(chapterIndex) {
+            let boundary = actualChapter > chapterIndex
+                ? chapters[actualChapter].start
+                : chapters[chapterIndex].start
+            if abs(global - boundary) > 0.5 {
+                chapterIndex = actualChapter
+                chapterEndHandledFor = nil
+            }
         }
 
         if wantsPlayback, sleepPolicy.poll() {
