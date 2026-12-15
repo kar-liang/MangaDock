@@ -173,6 +173,14 @@ final class ListenPlayerEngine {
     @ObservationIgnored private var stallRetries = 0
     /// seek 代次：重建重试后旧 seek 的完成回调晚到时不能清掉新 seek 的状态
     @ObservationIgnored private var seekGeneration = 0
+    /// 当前在飞 seek 的流内目标（回调看门狗重发用）
+    @ObservationIgnored private var seekTargetItemTime: Double?
+    /// 起播落点复核：startPlayTime 的落点要等帧时钟接管后才可信，
+    /// 先记下目标，tick 里帧流动后比对、偏了补精确 seek
+    @ObservationIgnored private var landingCheck: (target: Double, since: Date)?
+    /// seek 完成后延迟记录真实落点：完成回调那刻时钟被预置为目标，
+    /// 当场读到的「实际」恒等于目标，必须等帧渲染后再读
+    @ObservationIgnored private var landedLogTarget: (target: Double, since: Date)?
     /// 最近一次 loadChapter 的落点（全书秒），同落点 seek 在飞时去重
     @ObservationIgnored private var lastSeekTargetGlobal: Double = -1
     /// 位置推进定时器：KSPlayer 没有周期时间回调，自己读
@@ -271,6 +279,9 @@ final class ListenPlayerEngine {
         pendingExplicitStart = nil
         stallRetries = 0
         seekPendingSince = nil
+        seekTargetItemTime = nil
+        landingCheck = nil
+        landedLogTarget = nil
         refreshEffectiveSpeed()
         updateNowPlaying()
 
@@ -369,6 +380,9 @@ final class ListenPlayerEngine {
         tickTimer?.invalidate()
         tickTimer = nil
         seekPendingSince = nil
+        seekTargetItemTime = nil
+        landingCheck = nil
+        landedLogTarget = nil
         pendingItemTime = nil
         endCurrentBook()
         epoch += 1
@@ -587,8 +601,13 @@ final class ListenPlayerEngine {
             return
         }
         lastSeekTargetGlobal = global
+        landedLogTarget = nil
         if loadedStreamIndex == chapter.trackIndex, let player {
             if player.isReadyToPlay {
+                // 清掉还没消费的起播落点：就绪回调晚到时若还拿旧
+                // pending 比对，会把这次点选顶回旧目标
+                pendingItemTime = nil
+                landingCheck = nil
                 seekInternal(to: itemTime, thenPlay: autoplay)
             } else {
                 pendingItemTime = itemTime
@@ -608,6 +627,13 @@ final class ListenPlayerEngine {
     /// startTime 走 KSOptions.startPlayTime，FFmpeg 打开时就定位
     /// 到目标（精确 seek），不用等就绪再 seek。
     private func adoptPlayer(forStreamIndex streamIndex: Int, startTime: Double) {
+        // 旧播放器的 seek 状态作废：它的完成回调可能永不来，
+        // seekPendingSince 留着会让新播放器的位置一直冻住
+        seekGeneration += 1
+        seekPendingSince = nil
+        seekTargetItemTime = nil
+        landingCheck = nil
+        landedLogTarget = nil
         player?.shutdown()
         let stream = streams[streamIndex]
         if let pre = prefetchedPlayer, pre.streamIndex == streamIndex {
@@ -642,6 +668,11 @@ final class ListenPlayerEngine {
         options.maxBufferDuration = 60
         options.userAgent = "MangaDock"
         let player = KSMEPlayer(url: url, options: options)
+        // KSMEPlayer init 会把音频会话改成 .moviePlayback 并激活，
+        // 盖掉我们真机验过的 .spokenAudio 口径；建完立刻改回来，
+        // 并记下会话已激活，退后台时暂停态才能正常让出
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+        sessionActive = true
         player.delegate = self
         player.playbackRate = Float(effectiveSpeed)
         player.prepareToPlay()
@@ -664,17 +695,20 @@ final class ListenPlayerEngine {
     }
 
     /// 播放器就绪（delegate 与预加载接管共用）：核对时长，
-    /// 落点偏了就补一次精确 seek，没偏就直接播。
+    /// 先按 startPlayTime 的落点起播，落点复核留到 tick。
     private func playerDidBecomeReady() {
         guard let player else { return }
         diag("listen", "播放器就绪 \(isTranscoded ? "转码" : "直链") 时长=\(Self.safeIntSeconds(player.duration))s 可播到=\(Self.safeIntSeconds(player.playableTime))s")
         checkSeekReliability()
         if let pendingItemTime {
             self.pendingItemTime = nil
-            if abs(player.currentPlaybackTime - pendingItemTime) > 1.5 {
-                seekInternal(to: pendingItemTime, thenPlay: wantsPlayback)
-                return
-            }
+            // 不在就绪回调里立刻 seek：KSPlayer 的 isReadyToPlay 在
+            // 源打开（.opened）时就置位，此时 MEPlayerItem.seek 只
+            // 处理 .reading/.paused/.finished/.seeking，.opened 时发
+            // 的 seek 被静默丢弃、完成回调永不来（2026-12-15 15:51
+            // 真机日志实锤：seek 开始后 17 秒无完成、位置冻住）。
+            // 先起播，等帧时钟接管后在 tick 里复核落点补精确 seek。
+            landingCheck = (target: pendingItemTime, since: Date())
         }
         if wantsPlayback {
             activateSessionAndPlay()
@@ -799,6 +833,19 @@ final class ListenPlayerEngine {
             lastBufferingDiag = now
             return
         }
+        // seek 完成回调看门狗：被丢弃的 seek 回调永不来。真在 seek
+        // 时 currentPlaybackTime 恒等于目标（MEPlayerItem 在
+        // .seeking 态直接返回 seekTime）；被丢弃时它返回帧时钟、
+        // 与目标差开。超 3 秒且位置不在目标就重发（此时源已进入
+        // .reading，重发必被接受）；20 秒重建兜底不变。合法的慢
+        // seek（真机 3–7 秒）位置恒等于目标，不会误触发。
+        if let seekPendingSince, let seekTargetItemTime,
+           now.timeIntervalSince(seekPendingSince) > 3,
+           abs(player.currentPlaybackTime - seekTargetItemTime) > 0.5 {
+            diag("listen", "seek无回调，重发 目标=\(Int(seekTargetItemTime))s 当前=\(Int(player.currentPlaybackTime))s", level: .warn)
+            seekInternal(to: seekTargetItemTime, thenPlay: wantsPlayback)
+            return
+        }
         guard let since = bufferingDiagSince,
               now.timeIntervalSince(since) > 8,
               let last = lastBufferingDiag,
@@ -845,6 +892,26 @@ final class ListenPlayerEngine {
         // 免得字幕高亮跳回旧位置
         if seekPendingSince == nil {
             position = min(global, duration > 0 ? duration : global)
+        }
+        // 起播落点复核：帧真正流动后时钟才来自实际帧时间戳，
+        // 这时比对才可信；偏超 0.5 秒补一次精确 seek（帧丢弃对齐）
+        if let landingCheck, seekPendingSince == nil,
+           player.playbackState == .playing, player.loadState == .playable,
+           Date().timeIntervalSince(landingCheck.since) > 0.6 {
+            self.landingCheck = nil
+            if abs(itemSeconds - landingCheck.target) > 0.5 {
+                diag("listen", "起播落点偏差 目标=\(String(format: "%.1f", landingCheck.target))s 实际=\(String(format: "%.1f", itemSeconds))s，补精确seek", level: .warn)
+                seekInternal(to: landingCheck.target, thenPlay: wantsPlayback)
+                return
+            }
+        }
+        // seek 落点复核日志：完成回调那刻时钟被预置为目标，
+        // 播起来 0.8 秒后读到的才是帧时钟的真实落点
+        if let landedLogTarget, seekPendingSince == nil, isPlaying,
+           Date().timeIntervalSince(landedLogTarget.since) > 0.8 {
+            self.landedLogTarget = nil
+            diag("listen", "seek落点复核 目标=\(String(format: "%.1f", landedLogTarget.target))s 实际=\(String(format: "%.1f", itemSeconds))s",
+                 level: abs(itemSeconds - landedLogTarget.target) <= 0.5 ? .info : .warn)
         }
         refreshEffectiveSpeed()
         if isPlaying, abs(Double(player.playbackRate) - effectiveSpeed) > 0.001 {
@@ -985,22 +1052,33 @@ final class ListenPlayerEngine {
         seekGeneration += 1
         let generation = seekGeneration
         seekPendingSince = Date()
+        seekTargetItemTime = max(0, seconds)
+        landedLogTarget = nil
         diag("listen", "seek 开始 目标=\(Int(seconds))s \(isTranscoded ? "转码" : "直链")")
         player.seek(time: max(0, seconds)) { [weak self] finished in
             guard let self else { return }
             MainActor.assumeIsolated {
                 guard self.seekGeneration == generation else { return }
                 self.seekPendingSince = nil
+                self.seekTargetItemTime = nil
                 self.seekLandedSerial += 1
-                // 落点偏差诊断：FFmpeg 精确 seek 落点应与目标一致，
-                // 偏差大时记日志区分是落点问题还是字幕时间轴问题；
-                // finished=false 说明 seek 被打断/没真正落点
-                let landed = self.player?.currentPlaybackTime ?? -1
-                if finished { self.stallRetries = 0 }
-                diag("listen", "seek 完成=\(finished) 目标=\(String(format: "%.1f", seconds))s 实际=\(landed.isFinite ? String(format: "%.1f", landed) : "-1")s \(self.isTranscoded ? "转码" : "直链")",
-                     level: finished && landed.isFinite && abs(landed - seconds) <= 1.5 ? .info : .warn)
+                // 落点不在这里读：完成回调那刻时钟被预置为目标，
+                // 读到的恒等于目标（旧日志「实际」恒等于目标就是
+                // 这个原因）。真实落点由 tick 在帧流动后记
+                // 「seek落点复核」行；finished=false 说明 seek 被
+                // 打断/没真正落点，单独标 warn。
+                if finished {
+                    self.stallRetries = 0
+                    self.landedLogTarget = (target: max(0, seconds), since: Date())
+                }
+                diag("listen", "seek 完成=\(finished) 目标=\(String(format: "%.1f", seconds))s \(self.isTranscoded ? "转码" : "直链")",
+                     level: finished ? .info : .warn)
                 if thenPlay, self.wantsPlayback {
                     self.activateSessionAndPlay()
+                } else {
+                    // KSPlayer seek 后 playbackState 停在 .seeking，
+                    // 暂停态 seek 不补 pause() 状态会一直挂着
+                    self.player?.pause()
                 }
                 self.syncPlayState()
             }
