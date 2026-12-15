@@ -94,6 +94,14 @@ final class ListenPlayerEngine {
     private(set) var sleepWaitingForEnd = false
     private(set) var sleepRemaining: TimeInterval?
 
+    /// 显式 seek 计数（拖进度/点行/切章都算）：字幕视图靠它确定性
+    /// 恢复跟随并定位，不再只靠位置跳变猜测（3.25 真机：拖进度
+    /// 音频跳了、字幕没跳，跳变检测没兜住）
+    private(set) var seekSerial = 0
+    /// seek 落地计数：落地后再补一次字幕定位（远距离跳转时
+    /// 懒加载行高未测准，第一次滚动可能落偏）
+    private(set) var seekLandedSerial = 0
+
     private(set) var bookId: String?
     private(set) var bookTitle = ""
     private(set) var author = ""
@@ -466,6 +474,7 @@ final class ListenPlayerEngine {
         guard hasBook, seconds.isFinite else { return }
         let target = min(max(0, seconds), duration > 0 ? duration : seconds)
         position = target
+        seekSerial += 1
         chapterEndHandledFor = nil
         if needsLoad {
             chapterIndex = ListenChapterMath.chapterIndex(forGlobalTime: target, chapters: chapters)
@@ -982,6 +991,7 @@ final class ListenPlayerEngine {
             MainActor.assumeIsolated {
                 guard self.seekGeneration == generation else { return }
                 self.seekPendingSince = nil
+                self.seekLandedSerial += 1
                 // 落点偏差诊断：FFmpeg 精确 seek 落点应与目标一致，
                 // 偏差大时记日志区分是落点问题还是字幕时间轴问题；
                 // finished=false 说明 seek 被打断/没真正落点

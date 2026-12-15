@@ -844,6 +844,31 @@ struct ListenLyricsListView: View {
                             following = true
                         }
                     }
+                    // 显式 seek（拖进度/点行/切章）确定性恢复跟随并定位：
+                    // 只靠位置跳变检测在 3.25 真机漏过（音频跳了字幕没跳），
+                    // seek 计数变化就直接定位，不猜
+                    .onChange(of: engine.seekSerial) { _, _ in
+                        following = true
+                        resumeTask?.cancel()
+                        let target = lyrics.activeInterludeIndex(at: displayPosition)
+                            .map { "interlude-\($0)" }
+                            ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
+                        diag("listen", "歌词定位 seekSerial=\(engine.seekSerial) 目标行=\(target) 位置=\(Int(displayPosition))s")
+                        withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
+                            proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                        }
+                    }
+                    // seek 落地后补定位一次：远距离跳转时懒加载行高
+                    // 未测准，第一次滚动可能落偏，落地时行已实现
+                    .onChange(of: engine.seekLandedSerial) { _, _ in
+                        guard following else { return }
+                        let target = lyrics.activeInterludeIndex(at: displayPosition)
+                            .map { "interlude-\($0)" }
+                            ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(target, anchor: UnitPoint(x: 0.5, y: focusPosition))
+                        }
+                    }
                     .onChange(of: following) { _, isFollowing in
                         guard isFollowing else { return }
                         withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
