@@ -866,12 +866,14 @@ struct ListenLyricsListView: View {
         .scaleEffect(isCurrent ? 1.03 : 1, anchor: .leading)
         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: isCurrent)
         .visualEffect { [rowHeights] content, proxy in
-            guard lyrics.isTimed else { return content }
+            // 无时间轴时距离效果归零（不能提前 return content，
+            // visualEffect 闭包两个分支类型必须一致）
             let frame = proxy.frame(in: .scrollView(axis: .vertical))
             let anchorY = viewportHeight * focusPosition
             let centerY = frame.minY + frame.height / 2
             let stride = (rowHeights[line.index] ?? 60) + lineSpacing
-            let distance = abs(centerY - anchorY) / max(stride, 1)
+            let distance = lyrics.isTimed
+                ? abs(centerY - anchorY) / max(stride, 1) : 0
             let blur = min(max(distance - 1.35, 0) * 3.1, 10) * 0.8
             let opacity: Double = {
                 if distance <= 1 { return 1 - 0.44 * distance }
@@ -881,7 +883,8 @@ struct ListenLyricsListView: View {
             let emphasis = isCurrent ? 1.0 : 0.52
             return content
                 .blur(radius: blur)
-                .opacity(opacity * emphasis + (isCurrent ? 0 : 0.1))
+                .opacity(lyrics.isTimed
+                    ? opacity * emphasis + (isCurrent ? 0 : 0.1) : 1)
         }
     }
 
