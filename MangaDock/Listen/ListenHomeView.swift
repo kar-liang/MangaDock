@@ -547,12 +547,13 @@ struct ListenBookDetailView: View {
     @State private var segmentInitialized = false
 
     var body: some View {
-        Group {
+        // 根视图必须是常在的真实视图（ZStack）：3.33 用 Group + 全空
+        // 条件分支时 .task 分发到不存在的子视图上、加载永不启动，
+        // 详情页整页空白（Yuan 2026-12-15 录屏）。默认分支给转圈，
+        // 任何状态下都有真实视图挂着
+        ZStack {
             if let detail {
                 content(detail)
-            } else if isLoading {
-                ProgressView("正在载入…").padding(.top, 60)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else if let errorMessage {
                 VStack(spacing: 12) {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -562,6 +563,9 @@ struct ListenBookDetailView: View {
                 }
                 .padding(.top, 60)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                ProgressView("正在载入…").padding(.top, 60)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
         .navigationTitle(detail?.title ?? "")
@@ -857,7 +861,10 @@ struct ListenBookDetailView: View {
     }
 
     private func load() async {
-        guard let client = ABSAccountStore.shared.client(for: account) else { return }
+        guard let client = ABSAccountStore.shared.client(for: account) else {
+            if detail == nil { errorMessage = "账号配置不完整，请到资源库检查" }
+            return
+        }
         isLoading = detail == nil
         defer { isLoading = false }
         do {
