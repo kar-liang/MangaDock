@@ -26,8 +26,6 @@ struct ListenTrackStream: Equatable {
     var startOffset: Double
     var duration: Double
     var url: URL
-    /// 本地缓存文件用的扩展名（按会话流的 MIME 推）
-    var fileExtension: String = "mp3"
 
     var endOffset: Double { startOffset + duration }
 }

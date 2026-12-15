@@ -1,4 +1,13 @@
 name: MangaDock
+
+packages:
+  # 听书播放引擎：FFmpeg 精确 seek（AVPlayer 对 MP3 靠索引估算，
+  # 本地文件也偏；KSPlayer 的 MEPlayer 扫帧头定位，拖进度准）。
+  # 钉 2.3.4：5.x 的二进制包缺 iOS 真机切片，2.3.4 是源码构建。
+  KSPlayer:
+    url: https://github.com/kingslay/KSPlayer
+    exactVersion: 2.3.4
+
 options:
   bundleIdPrefix: com.karliang
   deploymentTarget:
@@ -39,12 +48,14 @@ targets:
         PRODUCT_NAME: MangaDock
         PRODUCT_BUNDLE_IDENTIFIER: com.karliang.mangadock
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "3.24"
-        CURRENT_PROJECT_VERSION: "160"
+        MARKETING_VERSION: "3.25"
+        CURRENT_PROJECT_VERSION: "161"
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: Support/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: ""
+    dependencies:
+      - package: KSPlayer
     info:
       path: Support/Info.plist
       properties:

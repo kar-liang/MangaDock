@@ -1,14 +1,17 @@
 import AVFoundation
 import Foundation
+import KSPlayer
 import Observation
 import UIKit
 
-/// 有声书播放引擎：XMGO 的 PlayerEngine 移植改造。
-/// 原样保留真机验过的部分：音频会话激活/让出时机、音量条修复、
-/// 缓冲状态守卫、打断与路由变化处理、epoch 竞态防护、定时关闭。
-/// 改造点：队列从「一集一个 Track」换成「一本书的章节表」——
-/// 多文件书切章 = 换流，单文件书切章 = 同一条流内 seek（章节偏移模式）；
-/// 解析从「每集 resolve」换成「开书建 ABS session 拿全部流」；
+/// 有声书播放引擎：XMGO 的 PlayerEngine 移植改造，播放核心换成
+/// KSPlayer 的 FFmpeg 引擎（KSMEPlayer）。换引擎的原因：AVPlayer
+/// 对 MP3 的 seek 靠 Xing 索引估算字节位置，远程和本地文件都偏
+/// （连续播放准、拖进度偏，2026-12-15 真机确认；转码与本地缓存
+/// 两条路都试过不满意），FFmpeg 扫帧头定位、seek 精确到帧。
+/// 保留真机验过的部分：音频会话激活/让出时机、音量条修复、
+/// 打断与路由变化处理、epoch 竞态防护、定时关闭、章节偏移模式
+/// （多文件书切章 = 换流，单文件书切章 = 同一条流内 seek）；
 /// 进度真相在服务器，本地只存冷启动恢复用的快照。
 
 enum ListenPlayerState: Equatable {
@@ -126,22 +129,22 @@ final class ListenPlayerEngine {
     @ObservationIgnored private let sink = ABSProgressSink()
     @ObservationIgnored private let sleepPolicy = ListenSleepPolicy()
     @ObservationIgnored private let nowPlaying = ListenNowPlayingController()
-    @ObservationIgnored private let player = AVPlayer()
+    /// 当前流的 FFmpeg 播放器（换流时重建，旧的 shutdown）
+    @ObservationIgnored private var player: KSMEPlayer?
+    /// 预加载好的下一条流播放器（章末切换直接接管，不等打开）
+    @ObservationIgnored private var prefetchedPlayer: (streamIndex: Int, player: KSMEPlayer)?
     @ObservationIgnored private let defaults: UserDefaults
 
     @ObservationIgnored private var client: ABSClient?
     @ObservationIgnored private var accountId: String?
     @ObservationIgnored private var streams: [ListenTrackStream] = []
     @ObservationIgnored private var loadedStreamIndex: Int?
-    @ObservationIgnored private var prefetched: (streamIndex: Int, item: AVPlayerItem, isLocal: Bool)?
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var wantsPlayback = false
-    /// 当前 item 是否来自本地章节缓存（本地文件逐帧 seek，定位准确）
-    private(set) var isLocalFile = false
-    /// 正在下载的章节缓存任务，按流序号去重
-    @ObservationIgnored private var cacheTasks: [Int: Task<Void, Never>] = [:]
-    /// 章节缓存下载失败的自动重试次数（每流每会话最多重试一次）
-    @ObservationIgnored private var cacheRetryCounts: [Int: Int] = [:]
+    /// 播放器就绪后要落到的流内时间（就绪前 seek 先记下）
+    @ObservationIgnored private var pendingItemTime: Double?
+    /// 最近一次缓冲进度（0-100，诊断日志用）
+    @ObservationIgnored private var lastBufferingProgress = 0
     @ObservationIgnored private var interrupted = false
     @ObservationIgnored private var sessionActive = false
     @ObservationIgnored private var needsLoad = false
@@ -158,17 +161,15 @@ final class ListenPlayerEngine {
     @ObservationIgnored private var stallDiagTimer: Timer?
     /// seek 发出后完成回调还没回来时的起始时刻（就绪后 seek 卡住也要诊断）
     @ObservationIgnored private var seekPendingSince: Date?
-    /// 转码 seek 卡住后重建 item 重试的次数（每会话上限 3 次防死循环）
-    @ObservationIgnored private var transcodeStallRetries = 0
+    /// seek 卡住后重建播放器重试的次数（每会话上限 3 次防死循环）
+    @ObservationIgnored private var stallRetries = 0
     /// seek 代次：重建重试后旧 seek 的完成回调晚到时不能清掉新 seek 的状态
     @ObservationIgnored private var seekGeneration = 0
     /// 最近一次 loadChapter 的落点（全书秒），同落点 seek 在飞时去重
     @ObservationIgnored private var lastSeekTargetGlobal: Double = -1
-    @ObservationIgnored private var pendingGlobalStart: TimeInterval?
-    @ObservationIgnored private var timeObserver: Any?
-    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
-    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
-    @ObservationIgnored private var itemTokens: [NSObjectProtocol] = []
+    /// 位置推进定时器：KSPlayer 没有周期时间回调，自己读
+    /// currentPlaybackTime 驱动 tick（章节边界/快照/心跳都靠它）
+    @ObservationIgnored private var tickTimer: Timer?
     @ObservationIgnored private var sessionTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var lastSinkReport = Date.distantPast
     @ObservationIgnored private var lastSnapshotSave = Date.distantPast
@@ -188,10 +189,8 @@ final class ListenPlayerEngine {
 
     deinit {
         stallDiagTimer?.invalidate()
-        if let timeObserver { player.removeTimeObserver(timeObserver) }
-        statusObservation?.invalidate()
-        timeControlObservation?.invalidate()
-        for token in itemTokens + sessionTokens {
+        tickTimer?.invalidate()
+        for token in sessionTokens {
             NotificationCenter.default.removeObserver(token)
         }
     }
@@ -199,21 +198,6 @@ final class ListenPlayerEngine {
     // MARK: - 装配
 
     private func configurePlayer() {
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
-            queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            MainActor.assumeIsolated { self.tick() }
-        }
-        timeControlObservation = player.observe(
-            \.timeControlStatus, options: [.new]
-        ) { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                MainActor.assumeIsolated { self.syncPlayState() }
-            }
-        }
         let center = NotificationCenter.default
         sessionTokens.append(center.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -277,7 +261,7 @@ final class ListenPlayerEngine {
         wantsPlayback = true
         needsLoad = false
         pendingExplicitStart = nil
-        transcodeStallRetries = 0
+        stallRetries = 0
         seekPendingSince = nil
         refreshEffectiveSpeed()
         updateNowPlaying()
@@ -293,9 +277,9 @@ final class ListenPlayerEngine {
         Task { [weak self] in
             guard let self else { return }
             do {
-                // 不再主动请求转码：定位准确靠章节本地缓存（本地文件
-                // 逐帧 seek）。只有服务器对个别不支持的格式自行返回
-                // 转码流时才走 HLS，那条被动路径保留免得播不了。
+                // 不再主动请求转码：FFmpeg 引擎 seek 精确，不需要
+                // 转码兜底。只有服务器对个别不支持的格式自行返回
+                // 转码流时才走 HLS（FFmpeg 同样能播），免得播不了。
                 let session = try await client.play(
                     itemId: book.id,
                     deviceId: self.accountStore.deviceId,
@@ -310,8 +294,7 @@ final class ListenPlayerEngine {
                 self.streams = session.audioTracks.sorted { $0.index < $1.index }.compactMap { track in
                     guard let url = client.streamURL(contentUrl: track.contentUrl) else { return nil }
                     return ListenTrackStream(index: track.index, startOffset: track.startOffset,
-                                             duration: track.duration, url: url,
-                                             fileExtension: ListenChapterCache.fileExtension(forMimeType: track.mimeType))
+                                             duration: track.duration, url: url)
                 }
                 guard !self.streams.isEmpty else {
                     self.failMessage("服务器没有返回可播的音频流")
@@ -375,18 +358,18 @@ final class ListenPlayerEngine {
     func stop() {
         stallDiagTimer?.invalidate()
         stallDiagTimer = nil
+        tickTimer?.invalidate()
+        tickTimer = nil
         seekPendingSince = nil
+        pendingItemTime = nil
         endCurrentBook()
         epoch += 1
         wantsPlayback = false
-        player.pause()
-        player.replaceCurrentItem(with: nil)
+        player?.shutdown()
+        player = nil
+        prefetchedPlayer?.player.shutdown()
+        prefetchedPlayer = nil
         loadedStreamIndex = nil
-        prefetched = nil
-        isLocalFile = false
-        for task in cacheTasks.values { task.cancel() }
-        cacheTasks = [:]
-        cacheRetryCounts = [:]
         bookId = nil
         accountId = nil
         bookTitle = ""
@@ -432,7 +415,7 @@ final class ListenPlayerEngine {
 
     func pause() {
         wantsPlayback = false
-        player.pause()
+        player?.pause()
         if state == .playing || state == .loading { state = .paused }
         isPlaying = false
         saveSnapshot(force: true)
@@ -450,7 +433,7 @@ final class ListenPlayerEngine {
         }
         guard let target = ListenChapterMath.nextTarget(global: position, chapters: chapters) else {
             wantsPlayback = false
-            player.pause()
+            player?.pause()
             state = .paused
             statusMessage = "已是最后一章"
             updateNowPlaying()
@@ -512,7 +495,7 @@ final class ListenPlayerEngine {
         settings.setSpeed(value, forBook: bookId)
         refreshEffectiveSpeed()
         if isPlaying {
-            player.rate = Float(effectiveSpeed)
+            player?.playbackRate = Float(effectiveSpeed)
         }
         updateNowPlaying()
     }
@@ -537,7 +520,7 @@ final class ListenPlayerEngine {
     private func fireSleep() {
         cancelSleep()
         wantsPlayback = false
-        player.pause()
+        player?.pause()
         state = .paused
         isPlaying = false
         statusMessage = "定时关闭，已暂停"
@@ -589,58 +572,22 @@ final class ListenPlayerEngine {
         let itemTime = ListenChapterMath.itemTime(global: global, trackStartOffset: stream.startOffset)
         // 同一落点的 seek 还在飞时不重复发：边界抖动或连点会让
         // loadChapter 以同一目标连环触发，每次重发 seek 都打断
-        // 上一次、服务器也跟着反复重置转码（3.20 seek 风暴的放大器）
-        if loadedStreamIndex == chapter.trackIndex, player.currentItem != nil,
+        // 上一次（3.20 seek 风暴的放大器，滞回已修根源，这里留守卫）
+        if loadedStreamIndex == chapter.trackIndex, player != nil,
            seekPendingSince != nil, abs(global - lastSeekTargetGlobal) < 0.5 {
             return
         }
         lastSeekTargetGlobal = global
-        if loadedStreamIndex == chapter.trackIndex, player.currentItem != nil {
-            // 本地缓存已下好但还在播远程 item：先切本地再定位
-            if !isLocalFile, cachedFileURL(for: stream) != nil {
-                swapToLocalFile(streamIndex: chapter.trackIndex)
-            }
-            if player.currentItem?.status == .readyToPlay {
+        if loadedStreamIndex == chapter.trackIndex, let player {
+            if player.isReadyToPlay {
                 seekInternal(to: itemTime, thenPlay: autoplay)
             } else {
-                pendingGlobalStart = global
+                pendingItemTime = itemTime
             }
         } else {
             state = .loading
             isBuffering = true
-            let item: AVPlayerItem
-            // 预取的远程 item 不能压过已下好的本地缓存：预取在章首就
-            // 建好，缓存通常几秒后才下完，若按预取优先切章会整章播
-            // 远程、定位又不准（3.22 复查发现）。缓存已就绪时用本地。
-            if let pre = prefetched, pre.streamIndex == chapter.trackIndex,
-               pre.isLocal || cachedFileURL(for: stream) == nil {
-                item = pre.item
-                isLocalFile = pre.isLocal
-                prefetched = nil
-            } else if let localURL = cachedFileURL(for: stream) {
-                item = AVPlayerItem(url: localURL)
-                isLocalFile = true
-            } else {
-                item = makeItem(url: stream.url)
-                isLocalFile = false
-            }
-            attachItemObservers(item)
-            player.replaceCurrentItem(with: item)
-            loadedStreamIndex = chapter.trackIndex
-            if !isLocalFile {
-                ensureCached(streamIndex: chapter.trackIndex)
-            }
-            if isTranscoded {
-                // 转码不等就绪、立刻定位：ABS 的转码从保存进度附近
-                // 开始生成分片，播放器若先拉第 0 段等就绪，服务器会
-                // 把转码重置回开头，随后 seek 到目标段又触发一次重置
-                // 并回 404，两次重置叠加就一直起不来。就绪前直接
-                // seek，播放器会先拉目标段，与服务器生成位置对齐
-                pendingGlobalStart = nil
-                seekInternal(to: itemTime, thenPlay: autoplay)
-            } else {
-                pendingGlobalStart = global
-            }
+            adoptPlayer(forStreamIndex: chapter.trackIndex, startTime: itemTime)
         }
         diag("listen", "切章 《\(bookTitle)》 第\(targetChapter + 1)章 \(chapter.title) 目标=\(Int(global))s 流内=\(Int(itemTime))s 流起点=\(Int(stream.startOffset))s \(isTranscoded ? "转码" : "直链")")
         saveSnapshot(force: true)
@@ -648,146 +595,109 @@ final class ListenPlayerEngine {
         maybePrefetchNextStream()
     }
 
-    /// 多文件书：提前把下一条流的 item 建好，章末切换不等网络；
-    /// 同时把下一条流的文件下进本地缓存，切过去直接本地播。
+    /// 给一条流装上播放器：预加载好的直接接管，否则新建。
+    /// startTime 走 KSOptions.startPlayTime，FFmpeg 打开时就定位
+    /// 到目标（精确 seek），不用等就绪再 seek。
+    private func adoptPlayer(forStreamIndex streamIndex: Int, startTime: Double) {
+        player?.shutdown()
+        let stream = streams[streamIndex]
+        if let pre = prefetchedPlayer, pre.streamIndex == streamIndex {
+            player = pre.player
+            prefetchedPlayer = nil
+            loadedStreamIndex = streamIndex
+            pendingItemTime = startTime
+            if pre.player.isReadyToPlay {
+                playerDidBecomeReady()
+            }
+        } else {
+            prefetchedPlayer?.player.shutdown()
+            prefetchedPlayer = nil
+            player = makeKSPlayer(url: stream.url, startTime: startTime)
+            loadedStreamIndex = streamIndex
+            pendingItemTime = startTime
+        }
+        startTickTimer()
+        startStallDiagTimer()
+    }
+
+    private func makeKSPlayer(url: URL, startTime: Double) -> KSMEPlayer {
+        let options = KSOptions()
+        // 精确 seek 是换引擎的全部理由：跳到关键帧后解码到目标帧
+        options.isAccurateSeek = true
+        options.videoDisable = true
+        // 远程控制我们自己管（NowPlaying），KSPlayer 别再注册一份
+        options.registerRemoteControll = false
+        options.isSeekedAutoPlay = false
+        options.startPlayTime = startTime
+        options.preferredForwardBufferDuration = 10
+        options.maxBufferDuration = 60
+        options.userAgent = "MangaDock"
+        let player = KSMEPlayer(url: url, options: options)
+        player.delegate = self
+        player.playbackRate = Float(effectiveSpeed)
+        player.prepareToPlay()
+        return player
+    }
+
+    /// 多文件书：提前把下一条流的播放器建好并开始加载，
+    /// 章末切换直接接管，不等打开。
     private func maybePrefetchNextStream() {
         guard settings.preloadNext, wantsPlayback,
               let chapter = currentChapter,
               chapter.trackIndex + 1 < streams.count else { return }
         let nextIndex = chapter.trackIndex + 1
-        ensureCached(streamIndex: nextIndex)
-        // 预取 item 过期就丢弃重建：切到别的章后旧预取对不上新
-        // 下一章；远程预取在缓存下好后也要换成本地 item，
-        // 否则章末切换用的还是远程那份
-        if let pre = prefetched,
-           pre.streamIndex != nextIndex
-               || (!pre.isLocal && cachedFileURL(for: streams[nextIndex]) != nil) {
-            prefetched = nil
+        if let pre = prefetchedPlayer, pre.streamIndex != nextIndex {
+            pre.player.shutdown()
+            prefetchedPlayer = nil
         }
-        guard prefetched == nil else { return }
-        let item: AVPlayerItem
-        let isLocal: Bool
-        if let localURL = cachedFileURL(for: streams[nextIndex]) {
-            item = AVPlayerItem(url: localURL)
-            isLocal = true
-        } else {
-            item = makeItem(url: streams[nextIndex].url)
-            isLocal = false
-        }
-        item.asset.loadValuesAsynchronously(forKeys: ["playable"]) {}
-        prefetched = (nextIndex, item, isLocal)
+        guard prefetchedPlayer == nil else { return }
+        prefetchedPlayer = (nextIndex, makeKSPlayer(url: streams[nextIndex].url, startTime: 0))
     }
 
-    /// 建播放 item：带 Authorization 头，HLS 分片请求才有鉴权
-    /// （播放列表 URL 上的 ?token= 不会传递到分片）。
-    private func makeItem(url: URL) -> AVPlayerItem {
-        if let header = client?.streamingAuthorizationHeader {
-            let asset = AVURLAsset(
-                url: url,
-                options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": header]])
-            return AVPlayerItem(asset: asset)
-        }
-        return AVPlayerItem(url: url)
-    }
-
-    private func attachItemObservers(_ item: AVPlayerItem) {
-        startStallDiagTimer()
-        statusObservation?.invalidate()
-        statusObservation = item.observe(\.status, options: [.initial, .new]) {
-            [weak self, weak item] _, _ in
-            DispatchQueue.main.async {
-                guard let self, let item else { return }
-                MainActor.assumeIsolated { self.itemStatusChanged(item) }
+    /// 播放器就绪（delegate 与预加载接管共用）：核对时长，
+    /// 落点偏了就补一次精确 seek，没偏就直接播。
+    private func playerDidBecomeReady() {
+        guard let player else { return }
+        diag("listen", "播放器就绪 \(isTranscoded ? "转码" : "直链") 时长=\(Self.safeIntSeconds(player.duration))s 可播到=\(Self.safeIntSeconds(player.playableTime))s")
+        checkSeekReliability()
+        if let pendingItemTime {
+            self.pendingItemTime = nil
+            if abs(player.currentPlaybackTime - pendingItemTime) > 1.5 {
+                seekInternal(to: pendingItemTime, thenPlay: wantsPlayback)
+                return
             }
         }
-        for token in itemTokens { NotificationCenter.default.removeObserver(token) }
-        itemTokens.removeAll()
-        let center = NotificationCenter.default
-        itemTokens.append(center.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { [weak self, weak item] _ in
-            guard let self, let item, self.player.currentItem === item else { return }
-            MainActor.assumeIsolated { self.itemDidPlayToEnd() }
-        })
-        itemTokens.append(center.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
-        ) { [weak self, weak item] note in
-            guard let self, let item, self.player.currentItem === item else { return }
-            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-            MainActor.assumeIsolated { self.handlePlaybackFailure(item: item, error: error, interrupted: true) }
-        })
-        itemTokens.append(center.addObserver(
-            forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
-        ) { [weak self, weak item] _ in
-            guard let self, let item, self.player.currentItem === item else { return }
-            let event = item.errorLog()?.events.last
-            let detail = event.map {
-                " 状态=\($0.errorStatusCode) \($0.errorComment ?? "")"
-            } ?? ""
-            diag("listen", "播放卡住（缓冲中断）\(detail)", level: .warn)
-        })
-    }
-
-    private func itemStatusChanged(_ item: AVPlayerItem) {
-        guard player.currentItem === item else { return }
-        switch item.status {
-        case .failed:
-            handlePlaybackFailure(item: item, error: item.error, interrupted: false)
-        case .readyToPlay:
-            let seekableEnd = item.seekableTimeRanges.last.map {
-                Self.safeIntSeconds(CMTimeRangeGetEnd($0.timeRangeValue).seconds)
-            } ?? -1
-            diag("listen", "播放器就绪 \(isTranscoded ? "转码" : "直链") 时长=\(Self.safeIntSeconds(item.duration.seconds))s 可seek到=\(seekableEnd)s")
-            checkSeekReliability(item)
-            if let pendingGlobalStart {
-                self.pendingGlobalStart = nil
-                let stream = streams[loadedStreamIndex ?? 0]
-                seekInternal(
-                    to: ListenChapterMath.itemTime(global: pendingGlobalStart,
-                                                   trackStartOffset: stream.startOffset),
-                    thenPlay: wantsPlayback)
-            } else if wantsPlayback {
-                activateSessionAndPlay()
-            }
-        default:
-            break
+        if wantsPlayback {
+            activateSessionAndPlay()
         }
     }
 
-    /// 流时长核对只记日志：远程 MP3 的估算偏差是点行不准的成因，
-    /// 现在靠章节本地缓存解决（本地文件逐帧 seek），不再切转码。
-    private func checkSeekReliability(_ item: AVPlayerItem) {
-        guard !isTranscoded, !isLocalFile,
+    /// 流时长核对只记日志（FFmpeg 时长来自帧扫描，本应与服务器一致）。
+    private func checkSeekReliability() {
+        guard let player,
               let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
         else { return }
-        let itemDuration = item.duration.seconds
+        let itemDuration = player.duration
         let streamDuration = streams[loadedStreamIndex].duration
         guard itemDuration.isFinite, itemDuration > 0, streamDuration > 0 else { return }
         let mismatch = abs(itemDuration - streamDuration)
         diag("listen", "流时长核对 播放器=\(Int(itemDuration))s 服务器=\(Int(streamDuration))s 差=\(Int(mismatch))s")
     }
 
-    private func itemDidPlayToEnd() {
-        // 一条流播完：多文件书 = 本章结束；单文件书 = 全书结束。
-        handleChapterEnd()
-    }
-
-    /// 播放失败统一处理：先把诊断细节记进日志（HTTP 状态码、脱敏地址、
+    /// 播放失败统一处理：先把诊断细节记进日志（错误域/码、脱敏地址、
     /// 直链/转码、token 形态），最后给用户中文文案。
-    private func handlePlaybackFailure(item: AVPlayerItem, error: Error?, interrupted: Bool) {
+    private func handlePlaybackFailure(error: Error?, interrupted: Bool) {
         let nsError = error as NSError?
-        let event = item.errorLog()?.events.last
-        let statusCode = event.flatMap { $0.errorStatusCode != 0 ? $0.errorStatusCode : nil }
         let notFound = ListenFailureDiagnostics.isNotFound(
-            statusCode: statusCode,
+            statusCode: nil,
             errorDomain: nsError?.domain ?? "",
             errorCode: nsError?.code ?? 0,
             description: error?.localizedDescription ?? "")
         let streamText = loadedStreamIndex.map { "流\($0 + 1)/\(streams.count)" } ?? "无流"
-        let uriText = event?.uri.flatMap(URL.init(string:)).map(ListenFailureDiagnostics.sanitized)
-            ?? loadedStreamIndex.flatMap { streams.indices.contains($0) ? ListenFailureDiagnostics.sanitized(streams[$0].url) : nil }
-            ?? "无"
-        diag("listen", "\(interrupted ? "播放中断" : "播放器加载失败") 《\(bookTitle)》 \(streamText) \(isTranscoded ? "转码" : "直链") HTTP=\(statusCode.map(String.init) ?? "-") 域=\(nsError?.domain ?? "-") 码=\(nsError?.code ?? 0) \(event?.errorComment ?? "") 地址=\(uriText) token=\(client?.streamTokenDescription ?? "-") 位置=\(Int(position))s", level: .error)
+        let uriText = loadedStreamIndex.flatMap {
+            streams.indices.contains($0) ? ListenFailureDiagnostics.sanitized(streams[$0].url) : nil
+        } ?? "无"
+        diag("listen", "\(interrupted ? "播放中断" : "播放器加载失败") 《\(bookTitle)》 \(streamText) \(isTranscoded ? "转码" : "直链") 域=\(nsError?.domain ?? "-") 码=\(nsError?.code ?? 0) \(error?.localizedDescription ?? "") 地址=\(uriText) token=\(client?.streamTokenDescription ?? "-") 位置=\(Int(position))s", level: .error)
 
         if interrupted, !notFound {
             failMessage("音频读取中断，请重试")
@@ -796,144 +706,11 @@ final class ListenPlayerEngine {
         }
     }
 
-    /// 字幕同步需要准确定位：直链 MP3 跳转靠估算，时长对得上也
-    /// 可能偏几秒（Xing 索引粒度约 1%），时长核对查不出来。
-    /// 有字幕的书直接切转码（HLS 按分片定位，落点准）并按书记住；
-    /// 用户手动切回过直链的不再自动切。
+    /// 字幕同步需要准确定位：FFmpeg 引擎 seek 精确到帧，
+    /// 不再需要转码/缓存兜底，这里只记一行日志留痕。
     func setSubtitleAccuracyNeeded(_ needed: Bool) {
-        guard needed, !isTranscoded, !isLocalFile,
-              let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
-        else { return }
-        let stream = streams[loadedStreamIndex]
-        if ListenChapterCache.isCacheable(duration: stream.duration) {
-            statusMessage = "字幕定位：本章缓存中，好了自动切本地播放"
-            diag("listen", "字幕已加载，缓存本章保证定位准确 《\(bookTitle)》", level: .warn)
-            ensureCached(streamIndex: loadedStreamIndex)
-        } else {
-            statusMessage = "单文件太长无法缓存，字幕定位可能有偏差"
-            diag("listen", "字幕已加载，但本流时长 \(Int(stream.duration))s 超过缓存上限 《\(bookTitle)》", level: .warn)
-        }
-    }
-
-    // MARK: - 章节本地缓存
-
-    private func cachedFileURL(for stream: ListenTrackStream) -> URL? {
-        guard let bookId, let accountId else { return nil }
-        return ListenChapterCache.playableFile(
-            accountId: accountId, bookId: bookId,
-            streamIndex: stream.index, sourceExtension: stream.fileExtension)
-    }
-
-    private func cacheKeepSet() -> Set<String> {
-        guard let bookId, let accountId else { return [] }
-        var keep: Set<String> = []
-        for index in [loadedStreamIndex, loadedStreamIndex.map { $0 + 1 }] {
-            if let index, streams.indices.contains(index) {
-                let stream = streams[index]
-                keep.insert(ListenChapterCache.fileName(
-                    accountId: accountId, bookId: bookId,
-                    streamIndex: stream.index,
-                    fileExtension: stream.fileExtension))
-                keep.insert(ListenChapterCache.fileName(
-                    accountId: accountId, bookId: bookId,
-                    streamIndex: stream.index,
-                    fileExtension: ListenChapterCache.playableExtension(
-                        sourceExtension: stream.fileExtension)))
-            }
-        }
-        return keep
-    }
-
-    /// 后台把一条流的文件下到本地缓存；MP3 还要转封装成 M4A
-    /// （AVPlayer 对 MP3 的 seek 靠索引估算，本地也偏；M4A 有
-    /// 逐样本表，seek 精确）。备好且正在播这条流时在当前位置
-    /// 无缝切过去。
-    private func ensureCached(streamIndex: Int) {
-        guard !isTranscoded, let bookId, let accountId, let client,
-              streams.indices.contains(streamIndex),
-              cacheTasks[streamIndex] == nil else { return }
-        let stream = streams[streamIndex]
-        guard ListenChapterCache.isCacheable(duration: stream.duration),
-              cachedFileURL(for: stream) == nil else { return }
-        let destination = ListenChapterCache.fileURL(
-            accountId: accountId, bookId: bookId,
-            streamIndex: stream.index, fileExtension: stream.fileExtension)
-        let myEpoch = epoch
-        diag("listen", "章节缓存开始 流\(streamIndex + 1)/\(streams.count)")
-        cacheTasks[streamIndex] = Task { [weak self] in
-            do {
-                if ListenChapterCache.existingFile(
-                    accountId: accountId, bookId: bookId,
-                    streamIndex: stream.index,
-                    fileExtension: stream.fileExtension) == nil {
-                    let bytes = try await client.downloadStream(url: stream.url, to: destination)
-                    diag("listen", "章节缓存完成 流\(streamIndex + 1) \(bytes / 1024)KB")
-                }
-                guard let self, self.epoch == myEpoch else { return }
-                if stream.fileExtension == "mp3",
-                   !ListenChapterCache.hasRemuxFailed(accountId: accountId, bookId: bookId,
-                                                      streamIndex: stream.index) {
-                    let m4aURL = ListenChapterCache.fileURL(
-                        accountId: accountId, bookId: bookId,
-                        streamIndex: stream.index, fileExtension: "m4a")
-                    let remuxed = await ListenChapterCache.remuxToM4A(
-                        source: destination, destination: m4aURL)
-                    guard self.epoch == myEpoch else { return }
-                    if remuxed {
-                        try? FileManager.default.removeItem(at: destination)
-                        diag("listen", "章节转封装完成 流\(streamIndex + 1)（M4A，seek 精确）")
-                    } else {
-                        ListenChapterCache.markRemuxFailed(
-                            accountId: accountId, bookId: bookId, streamIndex: stream.index)
-                        diag("listen", "章节转封装失败 流\(streamIndex + 1)，回退 MP3 本地播", level: .warn)
-                    }
-                }
-                self.cacheTasks[streamIndex] = nil
-                self.cacheRetryCounts[streamIndex] = nil
-                ListenChapterCache.evictIfNeeded(keeping: self.cacheKeepSet())
-                if self.loadedStreamIndex == streamIndex, !self.isLocalFile {
-                    self.swapToLocalFile(streamIndex: streamIndex)
-                }
-                self.maybePrefetchNextStream()
-            } catch {
-                guard let self, self.epoch == myEpoch else { return }
-                self.cacheTasks[streamIndex] = nil
-                diag("listen", "章节缓存失败 流\(streamIndex + 1)：\(error.localizedDescription)", level: .warn)
-                // 下载失败不重试的话整章都停在远程播、定位不准；
-                // 网络抖动多半是一过性的，隔 10 秒自动重试一次
-                let retries = self.cacheRetryCounts[streamIndex] ?? 0
-                if retries < 1 {
-                    self.cacheRetryCounts[streamIndex] = retries + 1
-                    Task { [weak self] in
-                        try? await Task.sleep(for: .seconds(10))
-                        guard let self, self.epoch == myEpoch else { return }
-                        diag("listen", "章节缓存重试 流\(streamIndex + 1)")
-                        self.ensureCached(streamIndex: streamIndex)
-                    }
-                }
-            }
-        }
-    }
-
-    /// 把当前远程 item 换成本地缓存文件，位置不变。
-    private func swapToLocalFile(streamIndex: Int) {
-        guard streams.indices.contains(streamIndex),
-              let url = cachedFileURL(for: streams[streamIndex]) else { return }
-        let stream = streams[streamIndex]
-        // seek 还在飞时 position 可能还没更新到落点（tick 按
-        // currentTime 写回），此时切换按 seek 目标落点，
-        // 免得刚点的那行被切换丢掉
-        let targetGlobal = (seekPendingSince != nil && lastSeekTargetGlobal >= 0)
-            ? lastSeekTargetGlobal : position
-        let itemTime = ListenChapterMath.itemTime(global: targetGlobal, trackStartOffset: stream.startOffset)
-        let item = AVPlayerItem(url: url)
-        attachItemObservers(item)
-        player.replaceCurrentItem(with: item)
-        loadedStreamIndex = streamIndex
-        isLocalFile = true
-        pendingGlobalStart = nil
-        seekInternal(to: itemTime, thenPlay: wantsPlayback)
-        diag("listen", "已切换本地缓存播放 流\(streamIndex + 1)")
+        guard needed else { return }
+        diag("listen", "字幕已加载，FFmpeg 精确 seek 《\(bookTitle)》")
     }
 
     // MARK: - 章末推进
@@ -957,7 +734,7 @@ final class ListenPlayerEngine {
     private func concludeBook() {
         diag("listen", "全书播完 《\(bookTitle)》")
         wantsPlayback = false
-        player.pause()
+        player?.pause()
         state = .ended
         isPlaying = false
         position = duration
@@ -971,9 +748,8 @@ final class ListenPlayerEngine {
 
     // MARK: - Tick
 
-    /// 卡住诊断定时器（墙钟驱动）：周期时间观察者只在播放推进时
-    /// 触发，起播前卡住时 tick 不跑；就绪后 seek 卡住时 item 已
-    /// ready、旧诊断又直接返回。两种卡法都要靠这个定时器兜底。
+    /// 卡住诊断定时器（墙钟驱动）：起播前卡住时位置不推进，
+    /// tick 虽然在跑但看不出卡在哪；就绪后 seek 卡住同理。
     private func startStallDiagTimer() {
         stallDiagTimer?.invalidate()
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
@@ -984,17 +760,25 @@ final class ListenPlayerEngine {
         stallDiagTimer = timer
     }
 
-    /// 播放器长时间没推进时把状态与错误日志摘出来写进运行日志：
-    /// HLS 起播失败时状态可能一直停在 unknown（不失败、不卡住），
-    /// 就绪后 seek 到未生成的分片也会一直等完成回调；两种情况
-    /// 只有 errorLog 里有分片的 HTTP 状态（401 鉴权 / 404 分片
-    /// 还没生成 / 超时），不摘出来无从下手。
+    private func startTickTimer() {
+        tickTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        tickTimer = timer
+    }
+
+    /// 播放器长时间没推进时把状态摘出来写进运行日志：打开流失败、
+    /// seek 到未生成分片（转码）、网络读不动，表面都是「转圈」，
+    /// 不摘状态无从下手。
     private func diagnoseStallIfNeeded() {
-        guard let item = player.currentItem, item.status != .failed else {
+        guard let player else {
             bufferingDiagSince = nil
             return
         }
-        let waitingForReady = item.status != .readyToPlay
+        let waitingForReady = !player.isReadyToPlay
         let waitingForSeek = seekPendingSince != nil
         guard waitingForReady || waitingForSeek else {
             bufferingDiagSince = nil
@@ -1011,60 +795,51 @@ final class ListenPlayerEngine {
               let last = lastBufferingDiag,
               now.timeIntervalSince(last) > 8 else { return }
         lastBufferingDiag = now
-        let event = item.errorLog()?.events.last
-        let eventText = event.map {
-            "HTTP=\($0.errorStatusCode) \($0.errorComment ?? "") 地址=\(ListenFailureDiagnostics.sanitized(URL(string: $0.uri ?? "") ?? URL(fileURLWithPath: "/")))"
-        } ?? "无错误事件"
-        let seekableEnd = item.seekableTimeRanges.last.map {
-            Self.safeIntSeconds(CMTimeRangeGetEnd($0.timeRangeValue).seconds)
-        } ?? -1
         let phase = waitingForSeek ? "等待seek完成" : "等待起播"
         diag("listen",
-             "\(phase) \(Int(now.timeIntervalSince(since)))s \(isTranscoded ? "转码" : "直链") 状态=\(item.status.rawValue) 播放控制=\(player.timeControlStatus.rawValue) 当前=\(Self.safeIntSeconds(player.currentTime().seconds))s 可seek到=\(seekableEnd)s 已载区间=\(item.loadedTimeRanges.count) \(eventText)",
+             "\(phase) \(Int(now.timeIntervalSince(since)))s \(isTranscoded ? "转码" : "直链") 播放状态=\(player.playbackState.rawValue) 加载状态=\(player.loadState.rawValue) 当前=\(Self.safeIntSeconds(player.currentPlaybackTime))s 可播到=\(Self.safeIntSeconds(player.playableTime))s 缓冲=\(lastBufferingProgress)%",
              level: .warn)
-        recoverTranscodeStallIfNeeded(item: item, waitingSince: since, now: now)
+        recoverStallIfNeeded(waitingSince: since, now: now)
     }
 
-    /// 转码 seek 卡住自愈：目标段还没生成时服务器先重置转码到
-    /// 目标附近、当次请求回 404，播放器对 404 分片的重试不一定
-    /// 能等到分片生成。卡住超 20 秒就重建 item 再 seek 一次——
-    /// 此时服务器已在目标附近生成，重拉大概率直接命中。
-    /// 每会话最多 3 次，超了就停在诊断日志上等人工看。
-    private func recoverTranscodeStallIfNeeded(item: AVPlayerItem, waitingSince: Date, now: Date) {
-        guard isTranscoded, seekPendingSince != nil,
+    /// seek 卡住自愈：卡住超 20 秒就重建播放器从当前位置再开
+    /// （转码时服务器已在目标附近生成分片，重开大概率直接命中；
+    /// 直链时多半是连接死了，重开换新连接）。每会话最多 3 次。
+    private func recoverStallIfNeeded(waitingSince: Date, now: Date) {
+        guard seekPendingSince != nil,
               now.timeIntervalSince(waitingSince) > 20,
-              transcodeStallRetries < 3,
+              stallRetries < 3,
               let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
         else { return }
-        transcodeStallRetries += 1
-        diag("listen", "转码seek卡住，重建播放重试 第\(transcodeStallRetries)次 目标=\(Int(position))s", level: .warn)
+        stallRetries += 1
+        diag("listen", "seek卡住，重建播放重试 第\(stallRetries)次 目标=\(Int(position))s", level: .warn)
         bufferingDiagSince = nil
         seekPendingSince = nil
         let stream = streams[loadedStreamIndex]
-        let newItem = makeItem(url: stream.url)
-        attachItemObservers(newItem)
-        player.replaceCurrentItem(with: newItem)
-        seekInternal(
-            to: ListenChapterMath.itemTime(global: position, trackStartOffset: stream.startOffset),
-            thenPlay: wantsPlayback)
+        adoptPlayer(
+            forStreamIndex: loadedStreamIndex,
+            startTime: ListenChapterMath.itemTime(global: position, trackStartOffset: stream.startOffset))
     }
 
     private func tick() {
         sleepRemaining = sleepPolicy.remaining
         sleepWaitingForEnd = sleepPolicy.waitingForEnd
-        diagnoseStallIfNeeded()
-        guard let item = player.currentItem, item.status == .readyToPlay,
+        guard let player, player.isReadyToPlay,
               let loadedStreamIndex, streams.indices.contains(loadedStreamIndex)
         else { return }
-        let itemSeconds = player.currentTime().seconds
+        let itemSeconds = player.currentPlaybackTime
         guard itemSeconds.isFinite, itemSeconds >= 0 else { return }
         let stream = streams[loadedStreamIndex]
         let global = ListenChapterMath.globalTime(itemTime: itemSeconds,
                                                   trackStartOffset: stream.startOffset)
-        position = min(global, duration > 0 ? duration : global)
+        // seek 在飞时播放器位置还没落到目标，先不写回 position，
+        // 免得字幕高亮跳回旧位置
+        if seekPendingSince == nil {
+            position = min(global, duration > 0 ? duration : global)
+        }
         refreshEffectiveSpeed()
-        if isPlaying, abs(Double(player.rate) - effectiveSpeed) > 0.001 {
-            player.rate = Float(effectiveSpeed)
+        if isPlaying, abs(Double(player.playbackRate) - effectiveSpeed) > 0.001 {
+            player.playbackRate = Float(effectiveSpeed)
         }
 
         // 章节边界：单文件书靠这里推进（流不会自己播完）；
@@ -1110,8 +885,8 @@ final class ListenPlayerEngine {
     // MARK: - 音频会话（XMGO 真机行为原样带）
 
     private func activateSessionAndPlay() {
-        guard !interrupted, player.currentItem?.status == .readyToPlay,
-              pendingGlobalStart == nil else { return }
+        guard !interrupted, let player, player.isReadyToPlay,
+              pendingItemTime == nil else { return }
         do {
             if !sessionActive {
                 let session = AVAudioSession.sharedInstance()
@@ -1124,7 +899,9 @@ final class ListenPlayerEngine {
             failMessage("无法启用音频输出")
             return
         }
-        player.playImmediately(atRate: Float(effectiveSpeed))
+        player.playbackRate = Float(effectiveSpeed)
+        player.play()
+        syncPlayState()
     }
 
     /// 音量条首次触摸时激活会话（冷启动暂停态下音量写入靠它）。
@@ -1159,7 +936,7 @@ final class ListenPlayerEngine {
         case .began:
             interrupted = true
             sessionActive = false
-            player.pause()
+            player?.pause()
             syncPlayState()
         case .ended:
             interrupted = false
@@ -1181,7 +958,7 @@ final class ListenPlayerEngine {
               AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable
         else { return }
         wantsPlayback = false
-        player.pause()
+        player?.pause()
         deactivateSession()
         syncPlayState()
     }
@@ -1195,50 +972,47 @@ final class ListenPlayerEngine {
     }
 
     private func seekInternal(to seconds: Double, thenPlay: Bool) {
-        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        guard let player else { return }
         seekGeneration += 1
         let generation = seekGeneration
         seekPendingSince = Date()
         diag("listen", "seek 开始 目标=\(Int(seconds))s \(isTranscoded ? "转码" : "直链")")
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) {
-            [weak self] finished in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                MainActor.assumeIsolated {
-                    guard self.seekGeneration == generation else { return }
-                    self.seekPendingSince = nil
-                    // 落点偏差诊断：远程流 seek 偶有估算误差，
-                    // 偏差大时记日志区分是落点问题还是字幕时间轴问题；
-                    // finished=false 说明 seek 被打断/没真正落点
-                    let landed = self.player.currentTime().seconds
-                    if finished { self.transcodeStallRetries = 0 }
-                    diag("listen", "seek 完成=\(finished) 目标=\(String(format: "%.1f", seconds))s 实际=\(landed.isFinite ? String(format: "%.1f", landed) : "-1")s \(self.isLocalFile ? "本地" : (self.isTranscoded ? "转码" : "直链"))",
-                         level: finished && landed.isFinite && abs(landed - seconds) <= 1.5 ? .info : .warn)
-                    if thenPlay, self.wantsPlayback {
-                        self.activateSessionAndPlay()
-                    }
+        player.seek(time: max(0, seconds)) { [weak self] finished in
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                guard self.seekGeneration == generation else { return }
+                self.seekPendingSince = nil
+                // 落点偏差诊断：FFmpeg 精确 seek 落点应与目标一致，
+                // 偏差大时记日志区分是落点问题还是字幕时间轴问题；
+                // finished=false 说明 seek 被打断/没真正落点
+                let landed = self.player?.currentPlaybackTime ?? -1
+                if finished { self.stallRetries = 0 }
+                diag("listen", "seek 完成=\(finished) 目标=\(String(format: "%.1f", seconds))s 实际=\(landed.isFinite ? String(format: "%.1f", landed) : "-1")s \(self.isTranscoded ? "转码" : "直链")",
+                     level: finished && landed.isFinite && abs(landed - seconds) <= 1.5 ? .info : .warn)
+                if thenPlay, self.wantsPlayback {
+                    self.activateSessionAndPlay()
                 }
+                self.syncPlayState()
             }
         }
     }
 
     private func syncPlayState() {
-        switch player.timeControlStatus {
+        guard let player else { return }
+        switch player.playbackState {
         case .playing:
             isPlaying = true
-            isBuffering = false
+            isBuffering = player.loadState == .loading
             if state == .loading || state == .paused { state = .playing }
-        case .waitingToPlayAtSpecifiedRate:
+        case .seeking:
             isBuffering = true
             isPlaying = false
-        case .paused:
+        case .paused, .stopped, .finished, .idle:
             isPlaying = false
-            // XMGO 真机守卫：换 item 途中的瞬态 .paused 不能清掉
-            // 加载中的缓冲标记，否则播放图标会闪。
+            // 换流途中的瞬态 paused 不能清掉加载中的缓冲标记，
+            // 否则播放图标会闪（XMGO 真机守卫，同理保留）
             if state != .loading || !wantsPlayback { isBuffering = false }
             if state == .playing || state == .loading { state = .paused }
-        @unknown default:
-            break
         }
         updateNowPlaying()
     }
@@ -1254,7 +1028,7 @@ final class ListenPlayerEngine {
     private func failMessage(_ message: String) {
         epoch += 1
         wantsPlayback = false
-        player.pause()
+        player?.pause()
         state = .failed
         isPlaying = false
         isBuffering = false
@@ -1296,6 +1070,48 @@ final class ListenPlayerEngine {
             position: position, totalDuration: duration)
         if let data = try? JSONEncoder().encode(snapshot) {
             defaults.set(data, forKey: Self.snapshotKey)
+        }
+    }
+}
+
+// MARK: - KSPlayer 回调
+
+extension ListenPlayerEngine: MediaPlayerDelegate {
+
+    /// 预加载的播放器也会回调，未被接管前一律忽略
+    private func isCurrent(_ player: some MediaPlayerProtocol) -> Bool {
+        (player as? KSMEPlayer) === self.player
+    }
+
+    func readyToPlay(player: some MediaPlayerProtocol) {
+        guard isCurrent(player) else { return }
+        playerDidBecomeReady()
+    }
+
+    func changeLoadState(player: some MediaPlayerProtocol) {
+        guard isCurrent(player) else { return }
+        syncPlayState()
+    }
+
+    func changeBuffering(player: some MediaPlayerProtocol, progress: Int) {
+        guard isCurrent(player) else { return }
+        lastBufferingProgress = progress
+        if wantsPlayback, progress < 100, player.loadState == .loading {
+            isBuffering = true
+        }
+    }
+
+    func playBack(player: some MediaPlayerProtocol, loopCount: Int) {
+        // 不开循环播放，这个回调不会来
+    }
+
+    func finish(player: some MediaPlayerProtocol, error: Error?) {
+        guard isCurrent(player) else { return }
+        if let error {
+            handlePlaybackFailure(error: error, interrupted: false)
+        } else {
+            // 一条流播完：多文件书 = 本章结束；单文件书 = 全书结束
+            handleChapterEnd()
         }
     }
 }
