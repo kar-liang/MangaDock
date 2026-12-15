@@ -726,8 +726,14 @@ struct ListenLyricsListView: View {
     /// scrollPosition 驱动的目标行：ScrollViewReader.scrollTo 对
     /// LazyVStack 未实现行远跳不可靠（3.27 真机：7 次拖进度只跳了
     /// 2 次，日志里 scrollTo 每次都调用了），改用系统 scrollPosition
-    /// 按 id 定位，远跳由框架负责实现目标行
+    /// 按 id 定位。3.28 真机单次赋值完全不滚动——照 MeloX 的做法
+    /// 加对齐校验重试（设目标→等帧更新→验目标行是否落在焦点
+    /// 锚点，未对齐就放开重驱动，最多 3 次）
     @State private var scrollTargetID: String?
+    @State private var alignTask: Task<Void, Never>?
+    /// 行帧缓存（scrollView 坐标系）：普通引用类型存 @State，
+    /// 滚动中频繁更新不触发视图刷新
+    @State private var frameCache = LyricFrameCache()
 
     private let lineSpacing: CGFloat = 28
     private let focusPosition: CGFloat = 0.30
@@ -753,7 +759,10 @@ struct ListenLyricsListView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onDisappear { resumeTask?.cancel() }
+        .onDisappear {
+            resumeTask?.cancel()
+            alignTask?.cancel()
+        }
     }
 
     private func messageState(title: String, detail: String) -> some View {
@@ -799,8 +808,8 @@ struct ListenLyricsListView: View {
                             }
                             Color.clear.frame(height: geo.size.height * (1 - focusPosition))
                         }
-                        .padding(.horizontal, 28)
                         .scrollTargetLayout()
+                        .padding(.horizontal, 28)
                     }
                     .scrollPosition(id: $scrollTargetID,
                                     anchor: UnitPoint(x: 0.5, y: focusPosition))
@@ -827,9 +836,8 @@ struct ListenLyricsListView: View {
                     }
                     .onChange(of: targetID) { _, target in
                         guard following else { return }
-                        withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                            scrollTargetID = target
-                        }
+                        ensureAlignment(to: target, viewportHeight: geo.size.height,
+                                        animated: true)
                     }
                     // 位置大跳变（拖进度/点行/切章）立即恢复跟随并定位，
                     // 不等浏览回跟的 4 秒计时
@@ -848,64 +856,49 @@ struct ListenLyricsListView: View {
                             .map { "interlude-\($0)" }
                             ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
                         diag("listen", "歌词定位 seekSerial=\(engine.seekSerial) 目标行=\(target) 位置=\(Int(displayPosition))s")
-                        withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                            scrollTargetID = target
-                        }
+                        ensureAlignment(to: target, viewportHeight: geo.size.height,
+                                        animated: true)
                     }
-                    // seek 落地后补定位一次：目标行还没实现时先放开
-                    // scrollPosition 再重新驱动，逼框架实现目标行
+                    // seek 落地后补对齐一次（无动画吸附纠偏）
                     .onChange(of: engine.seekLandedSerial) { _, _ in
                         guard following else { return }
                         let target = lyrics.activeInterludeIndex(at: displayPosition)
                             .map { "interlude-\($0)" }
                             ?? "line-\(lyrics.currentLineIndex(at: displayPosition) ?? 0)"
-                        let targetIndex = lyrics.currentLineIndex(at: displayPosition) ?? 0
-                        if rowHeights[targetIndex] != nil {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                scrollTargetID = target
-                            }
-                        } else {
-                            scrollTargetID = nil
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(60))
-                                guard following else { return }
-                                withAnimation(.easeInOut(duration: 0.25)) {
-                                    scrollTargetID = target
-                                }
-                            }
-                        }
+                        ensureAlignment(to: target, viewportHeight: geo.size.height,
+                                        animated: false)
                     }
                     .onChange(of: following) { _, isFollowing in
                         guard isFollowing else { return }
-                        withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                            scrollTargetID = targetID
-                        }
+                        ensureAlignment(to: targetID, viewportHeight: geo.size.height,
+                                        animated: true)
                     }
                     // 控制区隐藏/唤回时视口高度变化，当前行重新对齐焦点
                     .onChange(of: geo.size.height) { _, _ in
                         guard following else { return }
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            scrollTargetID = targetID
-                        }
+                        ensureAlignment(to: targetID, viewportHeight: geo.size.height,
+                                        animated: false)
                     }
                     .task {
-                        scrollTargetID = targetID
+                        ensureAlignment(to: targetID, viewportHeight: geo.size.height,
+                                        animated: false)
                     }
-                    bottomOverlay(lyrics: lyrics, targetID: targetID)
+                    bottomOverlay(lyrics: lyrics, targetID: targetID,
+                                  viewportHeight: geo.size.height)
                 }
         }
     }
 
-    private func bottomOverlay(lyrics: LoadedLyrics, targetID: String) -> some View {
+    private func bottomOverlay(lyrics: LoadedLyrics, targetID: String,
+                               viewportHeight: CGFloat) -> some View {
         // 只留「回到当前行」：字幕文件名不显示（Yuan 2026-12-15 定）
         Group {
             if !following, lyrics.isTimed {
                 Button {
                     following = true
                     onInteract()
-                    withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
-                        scrollTargetID = targetID
-                    }
+                    ensureAlignment(to: targetID, viewportHeight: viewportHeight,
+                                    animated: true)
                 } label: {
                     Label("回到当前行", systemImage: "arrow.down.to.line")
                         .font(.subheadline.weight(.medium))
@@ -927,6 +920,62 @@ struct ListenLyricsListView: View {
             guard !Task.isCancelled else { return }
             following = true
         }
+    }
+
+    // MARK: 对齐驱动（照 MeloX ensureFocusAlignment 的做法）
+
+    /// 把目标行驱动到焦点锚点并校验：单次给 scrollPosition 赋值
+    /// 在真机上经常不生效（3.28 实测完全不滚动），所以设目标后
+    /// 等行帧更新、验目标行锚点偏差，未对齐就放开重驱动，
+    /// 最多 3 次；结果记日志，下次日志能直接看对齐没对齐
+    private func ensureAlignment(to target: String, viewportHeight: CGFloat,
+                                 animated: Bool) {
+        alignTask?.cancel()
+        alignTask = Task { @MainActor in
+            let anchorY = viewportHeight * focusPosition
+            for attempt in 0..<3 {
+                guard !Task.isCancelled, following else { return }
+                if let error = alignmentError(of: target, anchorY: anchorY),
+                   error <= 2 {
+                    diag("listen", "歌词对齐 目标=\(target) 尝试=\(attempt) 已对齐")
+                    return
+                }
+                if scrollTargetID == target || attempt > 0 {
+                    var reset = Transaction(animation: nil)
+                    reset.disablesAnimations = true
+                    withTransaction(reset) { scrollTargetID = nil }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                }
+                if animated && attempt == 0 {
+                    withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
+                        scrollTargetID = target
+                    }
+                } else {
+                    scrollTargetID = target
+                }
+                try? await Task.sleep(for: .milliseconds(180))
+            }
+            guard !Task.isCancelled, following else { return }
+            let error = alignmentError(of: target, anchorY: anchorY)
+            diag("listen", "歌词对齐 目标=\(target) 三次未对齐 偏差=\(error.map { "\(Int($0))pt" } ?? "目标行未实现")")
+        }
+    }
+
+    /// 目标行锚点与焦点锚点的偏差（pt）；目标行还没实现时返回 nil
+    private func alignmentError(of target: String, anchorY: CGFloat) -> CGFloat? {
+        let frame: CGRect?
+        if target.hasPrefix("interlude-"),
+           let index = Int(target.dropFirst("interlude-".count)) {
+            frame = frameCache.interludes[index]
+        } else if target.hasPrefix("line-"),
+                  let index = Int(target.dropFirst("line-".count)) {
+            frame = frameCache.lines[index]
+        } else {
+            frame = nil
+        }
+        guard let frame else { return nil }
+        return abs(frame.minY + frame.height * focusPosition - anchorY)
     }
 
     // MARK: 行
@@ -968,6 +1017,10 @@ struct ListenLyricsListView: View {
         }
         .buttonStyle(LyricRowButtonStyle())
         .id("line-\(line.index)")
+        .onGeometryChange(for: CGRect.self,
+                          of: { $0.frame(in: .scrollView(axis: .vertical)) }) { frame in
+            frameCache.lines[line.index] = frame
+        }
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
             if abs((rowHeights[line.index] ?? 0) - height) > 0.5 {
                 rowHeights[line.index] = height
@@ -1022,6 +1075,10 @@ struct ListenLyricsListView: View {
         }
         .buttonStyle(LyricRowButtonStyle())
         .id("interlude-\(line.index)")
+        .onGeometryChange(for: CGRect.self,
+                          of: { $0.frame(in: .scrollView(axis: .vertical)) }) { frame in
+            frameCache.interludes[line.index] = frame
+        }
         .scaleEffect(isActive ? 1.03 : 1, anchor: .leading)
         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: isActive)
         .visualEffect { content, proxy in
@@ -1040,6 +1097,13 @@ struct ListenLyricsListView: View {
                 .opacity(opacity * (isActive ? 1.0 : 0.52) + (isActive ? 0 : 0.1))
         }
     }
+}
+
+/// 字幕行帧缓存（scrollView 坐标系）：对齐校验用。引用类型，
+/// 滚动中每帧更新不触发视图刷新
+private final class LyricFrameCache {
+    var lines: [Int: CGRect] = [:]
+    var interludes: [Int: CGRect] = [:]
 }
 
 /// 当前句逐字辉光：逐字点亮度驱动每字不透明度，整句带柔光阴影。
