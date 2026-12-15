@@ -67,7 +67,25 @@ struct LoadedLyrics: Equatable {
     }
 
     func estimatedDuration(of line: LyricLine) -> Double {
-        ListenLyricWordProgress.estimatedDuration(text: line.text)
+        ListenLyricWordProgress.estimatedDuration(
+            text: line.text, rate: calibratedCharsPerSecond)
+    }
+
+    /// 用字幕自身的句距校准朗读速度：相邻句间隔除以字数即该句语速，
+    /// 取中位数抗停顿干扰。样本太少时退回默认 4.2 字/秒
+    var calibratedCharsPerSecond: Double {
+        var samples: [Double] = []
+        for index in lines.indices.dropLast() {
+            guard let start = lines[index].time,
+                  let next = lines[index + 1].time else { continue }
+            let gap = next - start
+            let chars = lines[index].text.count
+            guard chars >= 4, gap >= 0.5, gap <= 15 else { continue }
+            samples.append(Double(chars) / gap)
+        }
+        guard samples.count >= 5 else { return 4.2 }
+        let sorted = samples.sorted()
+        return min(max(sorted[sorted.count / 2], 2.5), 8)
     }
 
     /// 间奏：相邻行间隔明显超过朗读时长（停顿/环境音）时，
@@ -394,15 +412,18 @@ enum ListenLyricsParser {
 /// 在间奏三点接管前收尾。
 enum ListenLyricWordProgress {
 
-    /// 朗读时长估算：约 4.2 字/秒，钳在 1.2–20 秒
-    static func estimatedDuration(text: String) -> Double {
-        min(max(Double(text.count) / 4.2, 1.2), 20)
+    /// 朗读时长估算：默认约 4.2 字/秒，钳在 1.2–20 秒；
+    /// rate 由字幕自身句距校准（见 LoadedLyrics.calibratedCharsPerSecond），
+    /// 朗读者语速快慢不同时逐字推进才跟得上
+    static func estimatedDuration(text: String, rate: Double = 4.2) -> Double {
+        min(max(Double(text.count) / max(rate, 0.5), 1.2), 20)
     }
 
     /// 逐字推进的行时长：下一句来得早按句距收尾；句距长（停顿/间奏）
     /// 只推进估算时长的 1.3 倍，不把高亮拖过沉默段
-    static func effectiveDuration(line: LyricLine, nextStart: Double?) -> Double {
-        let estimated = estimatedDuration(text: line.text)
+    static func effectiveDuration(line: LyricLine, nextStart: Double?,
+                                  rate: Double = 4.2) -> Double {
+        let estimated = estimatedDuration(text: line.text, rate: rate)
         guard let start = line.time, let nextStart else { return estimated }
         let gap = max(nextStart - start, 0.1)
         return gap <= estimated ? gap : min(gap, estimated * 1.3)
@@ -657,6 +678,30 @@ final class ListenLyricsLoader: ObservableObject {
     }
 }
 
+/// 字幕同步偏移（秒，正数 = 字幕延后显示）：字幕文件与音频版本
+/// 对不齐（片头长短不同、压制差异）时逐章微调，按书+流序存本机
+enum ListenLyricsOffsetStore {
+    private static let key = "mangadock.listen.lyricOffsets"
+
+    static func offset(bookId: String, trackIndex: Int) -> Double {
+        let dict = UserDefaults.standard.dictionary(forKey: key)
+            as? [String: Double] ?? [:]
+        return dict["\(bookId)|\(trackIndex)"] ?? 0
+    }
+
+    static func setOffset(_ value: Double, bookId: String, trackIndex: Int) {
+        var dict = UserDefaults.standard.dictionary(forKey: key)
+            as? [String: Double] ?? [:]
+        let id = "\(bookId)|\(trackIndex)"
+        if value == 0 {
+            dict.removeValue(forKey: id)
+        } else {
+            dict[id] = value
+        }
+        UserDefaults.standard.set(dict, forKey: key)
+    }
+}
+
 // MARK: - 播放页字幕列表
 
 /// 播放页内嵌字幕（3.13 起对齐 Apple Music 歌词页）：封面飞到
@@ -667,8 +712,13 @@ final class ListenLyricsLoader: ObservableObject {
 struct ListenLyricsListView: View {
     @Environment(ListenPlayerEngine.self) private var engine
     @ObservedObject var loader: ListenLyricsLoader
+    /// 同步偏移（秒，正数 = 字幕延后显示）
+    var offset: Double
     /// 用户在字幕区有交互（滑动/点句）时回调，播放页据此唤出控制区
     var onInteract: () -> Void
+
+    /// 偏移后的字幕时钟：所有高亮/间奏判定都走它，点句跳转再加回偏移
+    private var displayPosition: Double { engine.position - offset }
 
     @State private var following = true
     @State private var resumeTask: Task<Void, Never>?
@@ -720,8 +770,8 @@ struct ListenLyricsListView: View {
     // MARK: 列表
 
     private func lyricsList(_ lyrics: LoadedLyrics) -> some View {
-        let currentIndex = lyrics.currentLineIndex(at: engine.position)
-        let activeInterlude = lyrics.activeInterludeIndex(at: engine.position)
+        let currentIndex = lyrics.currentLineIndex(at: displayPosition)
+        let activeInterlude = lyrics.activeInterludeIndex(at: displayPosition)
         let targetID: String = {
             if let activeInterlude { return "interlude-\(activeInterlude)" }
             return "line-\(currentIndex ?? 0)"
@@ -832,7 +882,7 @@ struct ListenLyricsListView: View {
         let isCurrent = line.index == currentIndex
         return Button {
             if lyrics.isTimed {
-                engine.seek(toGlobal: lyrics.globalTime(of: line))
+                engine.seek(toGlobal: lyrics.globalTime(of: line) + offset)
                 following = true
                 onInteract()
             }
@@ -843,7 +893,8 @@ struct ListenLyricsListView: View {
                         ListenLyricGlowText(
                             line: line,
                             lineStartGlobal: lyrics.globalTime(of: line),
-                            duration: wordDuration(line, lyrics: lyrics))
+                            duration: wordDuration(line, lyrics: lyrics),
+                            offset: offset)
                     } else {
                         Text(line.text)
                             .font(.system(size: 26, weight: .heavy))
@@ -896,7 +947,8 @@ struct ListenLyricsListView: View {
         let nextStart = lyrics.lines.indices.contains(line.index + 1)
             ? lyrics.lines[line.index + 1].time : nil
         return ListenLyricWordProgress.effectiveDuration(
-            line: line, nextStart: nextStart)
+            line: line, nextStart: nextStart,
+            rate: lyrics.calibratedCharsPerSecond)
     }
 
     private func interludeRow(after line: LyricLine, lyrics: LoadedLyrics,
@@ -905,12 +957,12 @@ struct ListenLyricsListView: View {
         let isActive = activeInterlude == line.index
         return Button {
             engine.seek(toGlobal: lyrics.globalTime(of: line)
-                + lyrics.estimatedDuration(of: line) + 1)
+                + lyrics.estimatedDuration(of: line) + 1 + offset)
             following = true
             onInteract()
         } label: {
             InterludeDots(progress: isActive
-                ? lyrics.interludeProgress(after: line, at: engine.position) : 0)
+                ? lyrics.interludeProgress(after: line, at: displayPosition) : 0)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(LyricRowButtonStyle())
@@ -943,6 +995,7 @@ private struct ListenLyricGlowText: View {
     let line: LyricLine
     let lineStartGlobal: Double
     let duration: Double
+    var offset: Double = 0
     @State private var anchorPosition: Double = 0
     @State private var anchorDate: Date = .now
 
@@ -972,7 +1025,7 @@ private struct ListenLyricGlowText: View {
 
     private func attributed(displayTime: Double) -> AttributedString {
         let brightness = ListenLyricWordProgress.brightness(
-            line: line, lineTime: displayTime - lineStartGlobal,
+            line: line, lineTime: displayTime - offset - lineStartGlobal,
             duration: duration)
         var result = AttributedString()
         for (index, char) in line.text.enumerated() {

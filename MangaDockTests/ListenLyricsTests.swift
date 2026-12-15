@@ -300,6 +300,30 @@ final class ListenLyricsTests: XCTestCase {
         XCTAssertEqual(values[3], 0)
     }
 
+    func testCalibratedRateFromLineGaps() {
+        // 每句 10 字、句距 2 秒 → 5 字/秒；一句 20 秒长停顿不污染中位数
+        var lines: [LyricLine] = []
+        for i in 0..<8 {
+            lines.append(LyricLine(time: Double(i * 2),
+                                   text: "一二三四五六七八九十", index: i))
+        }
+        lines.append(LyricLine(time: 100, text: "一二三四五六七八九十", index: 8))
+        let lyrics = LoadedLyrics(lines: lines, basis: .global, sourceName: "x.lrc")
+        XCTAssertEqual(lyrics.calibratedCharsPerSecond, 5, accuracy: 0.01)
+        // 样本不足退回默认
+        let few = LoadedLyrics(
+            lines: [LyricLine(time: 0, text: "一二三四五六七八九十", index: 0),
+                    LyricLine(time: 2, text: "一二三四五六七八九十", index: 1)],
+            basis: .global, sourceName: "x.lrc")
+        XCTAssertEqual(few.calibratedCharsPerSecond, 4.2, accuracy: 0.001)
+    }
+
+    func testEstimatedDurationUsesRate() {
+        let fast = ListenLyricWordProgress.estimatedDuration(
+            text: "一二三四五六七八九十", rate: 5)
+        XCTAssertEqual(fast, 2, accuracy: 0.001)
+    }
+
     func testEffectiveDurationCapsLongGap() {
         let line = LyricLine(time: 0, text: "爱你爱我")  // 估算约 1.2 秒
         let duration = ListenLyricWordProgress.effectiveDuration(

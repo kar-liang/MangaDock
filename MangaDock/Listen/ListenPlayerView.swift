@@ -383,6 +383,7 @@ struct ListenPlayerView: View {
     @State private var scrubPosition: Double = 0
     @State private var extractor = ListenCoverColorExtractor()
     @StateObject private var lyricsLoader = ListenLyricsLoader()
+    @State private var lyricOffset: Double = 0
     @State private var controlsVisible = true
     @State private var controlsHideTask: Task<Void, Never>?
 
@@ -408,6 +409,8 @@ struct ListenPlayerView: View {
                       : "off") {
                     guard showLyrics, let bookId = engine.bookId,
                           let accountId = engine.currentAccountId else { return }
+                    lyricOffset = ListenLyricsOffsetStore.offset(
+                        bookId: bookId, trackIndex: engine.currentTrackIndex)
                     await lyricsLoader.load(
                         bookId: bookId, accountId: accountId,
                         trackIndex: engine.currentTrackIndex,
@@ -453,6 +456,27 @@ struct ListenPlayerView: View {
     private func pokeControls() {
         controlsVisible = true
         scheduleControlsHide()
+    }
+
+    private var lyricOffsetLabel: String {
+        if lyricOffset > 0 {
+            return "延后 \(String(format: "%.1f", lyricOffset)) 秒"
+        }
+        return "提前 \(String(format: "%.1f", -lyricOffset)) 秒"
+    }
+
+    private func adjustLyricOffset(by delta: Double) {
+        adjustLyricOffset(to: lyricOffset + delta)
+    }
+
+    private func adjustLyricOffset(to value: Double) {
+        lyricOffset = min(max(value, -30), 30)
+        if let bookId = engine.bookId {
+            ListenLyricsOffsetStore.setOffset(
+                lyricOffset, bookId: bookId,
+                trackIndex: engine.currentTrackIndex)
+        }
+        pokeControls()
     }
 
     private func scheduleControlsHide() {
@@ -615,7 +639,9 @@ struct ListenPlayerView: View {
     private var lyricsLayer: some View {
         VStack(spacing: 0) {
             lyricsHeader
-            ListenLyricsListView(loader: lyricsLoader) { pokeControls() }
+            ListenLyricsListView(loader: lyricsLoader, offset: lyricOffset) {
+                pokeControls()
+            }
         }
     }
 
@@ -766,6 +792,28 @@ struct ListenPlayerView: View {
                 engine.skip(by: 30)
             } label: {
                 Label("快进 30 秒", systemImage: "goforward.30")
+            }
+            if showLyrics {
+                Section("字幕同步") {
+                    Button {
+                        adjustLyricOffset(by: -0.5)
+                    } label: {
+                        Label("字幕提前 0.5 秒", systemImage: "backward.end")
+                    }
+                    Button {
+                        adjustLyricOffset(by: 0.5)
+                    } label: {
+                        Label("字幕延后 0.5 秒", systemImage: "forward.end")
+                    }
+                    if lyricOffset != 0 {
+                        Button {
+                            adjustLyricOffset(to: 0)
+                        } label: {
+                            Label("重置同步（当前\(lyricOffsetLabel)）",
+                                  systemImage: "arrow.counterclockwise")
+                        }
+                    }
+                }
             }
         } label: {
             Image(systemName: "ellipsis")
