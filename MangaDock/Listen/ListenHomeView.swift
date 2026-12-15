@@ -71,10 +71,12 @@ final class ListenLibraryStore: ObservableObject {
     func load(account: ABSAccountStore.Account, force: Bool = false) async {
         guard force || loadedAccountId != account.id || libraries.isEmpty else { return }
         guard let client = ABSAccountStore.shared.client(for: account) else { return }
-        // 先上快照：冷启动立刻有内容，转圈只在无缓存时出现
-        if libraries.isEmpty, let snapshot = ListenHomeCache.load(accountId: account.id) {
-            libraries = snapshot.libraries
-            inProgress = snapshot.inProgress.map {
+        // 先上快照：冷启动立刻有内容，转圈只在无缓存时出现。
+        // 换账号时旧账号的书库不能留着闪一下，先清掉再上新账号快照
+        if loadedAccountId != account.id {
+            let snapshot = ListenHomeCache.load(accountId: account.id)
+            libraries = snapshot?.libraries ?? []
+            inProgress = (snapshot?.inProgress ?? []).map {
                 InProgressBook(item: $0.item, progress: $0.progress)
             }
         }
@@ -681,9 +683,13 @@ struct ListenBookDetailView: View {
         text = text.replacingOccurrences(
             of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
         text = text.replacingOccurrences(
-            of: "(?i)</p>\\s*<p>", with: "\n\n", options: .regularExpression)
+            of: "(?i)<p[^>]*>", with: "\n\n", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: "(?i)</p>", with: "", options: .regularExpression)
         text = text.replacingOccurrences(
             of: "<[^>]+>", with: "", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: "\n{3,}", with: "\n\n", options: .regularExpression)
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -767,7 +773,9 @@ struct ListenBookDetailView: View {
     }
 
     private func chapterPage(_ book: ABSBookDetail) -> some View {
-        ScrollViewReader { proxy in
+        let progressChapter = Self.progressChapterIndex(
+            progress: progress, chapters: book.media.chapters)
+        return ScrollViewReader { proxy in
             ScrollView {
                 if book.media.chapters.isEmpty {
                     Text("这本书没有章节信息，整本连续播放。")
@@ -779,7 +787,8 @@ struct ListenBookDetailView: View {
                 } else {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(book.media.chapters.enumerated()), id: \.offset) { index, chapter in
-                            chapterRow(book, index: index, chapter: chapter)
+                            chapterRow(book, index: index, chapter: chapter,
+                                       progressChapter: progressChapter)
                                 .id(index)
                         }
                     }
@@ -787,11 +796,13 @@ struct ListenBookDetailView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if engine.bookId == book.id {
+                if let target = locateTargetChapter(book) {
+                    let isPlaying = engine.bookId == book.id
                     Button {
-                        locateCurrentChapter(proxy)
+                        locateCurrentChapter(proxy, target: target)
                     } label: {
-                        Label("当前章", systemImage: "waveform")
+                        Label(isPlaying ? "当前章" : "上次听到",
+                              systemImage: isPlaying ? "waveform" : "bookmark.fill")
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
@@ -802,19 +813,43 @@ struct ListenBookDetailView: View {
                 }
             }
             .onAppear {
-                if engine.bookId == book.id { locateCurrentChapter(proxy) }
+                if let target = locateTargetChapter(book) {
+                    locateCurrentChapter(proxy, target: target)
+                }
             }
             .onChange(of: segment) { _, newValue in
-                if newValue == 1, engine.bookId == book.id {
-                    locateCurrentChapter(proxy)
+                if newValue == 1, let target = locateTargetChapter(book) {
+                    locateCurrentChapter(proxy, target: target)
                 }
             }
         }
     }
 
-    /// 滚到当前章：LazyVStack 远跳靠估算，重复 scrollTo 几次逼近
-    private func locateCurrentChapter(_ proxy: ScrollViewProxy) {
-        let target = engine.chapterIndex
+    /// 章节页要定位到的章节：在播的书用引擎当前章，
+    /// 没在播的书用服务端进度落点（听过一半的书进详情
+    /// 直接落在上次那章，而不是从第一章开始找）
+    private func locateTargetChapter(_ book: ABSBookDetail) -> Int? {
+        if engine.bookId == book.id { return engine.chapterIndex }
+        return Self.progressChapterIndex(progress: progress,
+                                         chapters: book.media.chapters)
+    }
+
+    /// 按服务端进度算上次听到的章节。已听完不算（重听从头，
+    /// 落信息页）；落点在章节缝隙时归下一章，与引擎口径一致
+    static func progressChapterIndex(progress: ABSProgress?,
+                                     chapters: [ABSChapter]) -> Int? {
+        guard let progress, !progress.isFinished,
+              progress.currentTime > 0, !chapters.isEmpty else { return nil }
+        for (index, chapter) in chapters.enumerated()
+        where progress.currentTime < chapter.end {
+            return index
+        }
+        return chapters.count - 1
+    }
+
+    /// 滚到目标章：LazyVStack 远跳靠估算，重复 scrollTo 几次逼近
+    /// （章节行等高，估算收敛快，不像歌词行那样需要逐帧校验）
+    private func locateCurrentChapter(_ proxy: ScrollViewProxy, target: Int) {
         Task { @MainActor in
             for _ in 0..<4 {
                 proxy.scrollTo(target, anchor: .center)
@@ -824,8 +859,12 @@ struct ListenBookDetailView: View {
     }
 
     private func chapterRow(_ book: ABSBookDetail, index: Int,
-                            chapter: ABSChapter) -> some View {
+                            chapter: ABSChapter,
+                            progressChapter: Int?) -> some View {
         let isCurrent = engine.bookId == book.id && engine.chapterIndex == index
+        let isProgress = !isCurrent && engine.bookId != book.id
+            && progressChapter == index
+        let highlighted = isCurrent || isProgress
         return Button {
             engine.play(book: book, account: account, startChapter: index)
             onOpenPlayer()
@@ -833,15 +872,19 @@ struct ListenBookDetailView: View {
             HStack(spacing: 12) {
                 Text("\(index + 1)")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(highlighted ? Color.accentColor : Color.secondary)
                     .frame(width: 36, alignment: .trailing)
                 Text(chapter.title)
-                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                    .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                    .font(.subheadline.weight(highlighted ? .semibold : .regular))
+                    .foregroundStyle(highlighted ? Color.accentColor : Color.primary)
                     .lineLimit(1)
                 Spacer()
                 if isCurrent {
                     Image(systemName: "waveform")
+                        .foregroundStyle(Color.accentColor)
+                } else if isProgress {
+                    Text("上次听到")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(Color.accentColor)
                 } else {
                     Text(formatListenTime(chapter.duration))
@@ -854,7 +897,7 @@ struct ListenBookDetailView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(isCurrent ? Color.accentColor.opacity(0.08) : Color.clear)
+        .background(highlighted ? Color.accentColor.opacity(0.08) : Color.clear)
         .overlay(alignment: .bottom) {
             Divider().padding(.leading, 64)
         }
@@ -875,7 +918,12 @@ struct ListenBookDetailView: View {
             errorMessage = nil
             if !segmentInitialized {
                 segmentInitialized = true
-                if (progress?.currentTime ?? 0) > 0 || engine.bookId == bookId {
+                // 在播或听过一半（未听完）的书默认落在章节页；
+                // 已听完的书重听从头开始，落信息页
+                if engine.bookId == bookId
+                    || Self.progressChapterIndex(
+                        progress: progress,
+                        chapters: detail?.media.chapters ?? []) != nil {
                     segment = 1
                 }
             }

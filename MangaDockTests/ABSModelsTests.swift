@@ -165,7 +165,42 @@ final class ABSModelsTests: XCTestCase {
         let raw = "&gt;&gt;好听 &amp; 燃<br>第二行<p>新段落</p><p>再一段</p>"
         XCTAssertEqual(
             ListenBookDetailView.cleanDescription(raw),
-            ">>好听 & 燃\n第二行新段落\n\n再一段")
+            ">>好听 & 燃\n第二行\n\n新段落\n\n再一段")
+    }
+
+    func testProgressChapterIndex() {
+        let chapters = [
+            ABSChapter(id: 0, start: 0, end: 100, title: "第1章"),
+            ABSChapter(id: 1, start: 100, end: 250, title: "第2章"),
+            ABSChapter(id: 2, start: 260, end: 400, title: "第3章"),
+        ]
+        func progress(_ time: Double, finished: Bool = false) -> ABSProgress {
+            ABSProgress(libraryItemId: "b", duration: 400, progress: time / 400,
+                        currentTime: time, isFinished: finished, lastUpdate: nil)
+        }
+        XCTAssertEqual(
+            ListenBookDetailView.progressChapterIndex(
+                progress: progress(50), chapters: chapters), 0)
+        // 落在章界/缝隙归下一章，与引擎口径一致
+        XCTAssertEqual(
+            ListenBookDetailView.progressChapterIndex(
+                progress: progress(100), chapters: chapters), 1)
+        XCTAssertEqual(
+            ListenBookDetailView.progressChapterIndex(
+                progress: progress(255), chapters: chapters), 2)
+        // 超出末章归末章
+        XCTAssertEqual(
+            ListenBookDetailView.progressChapterIndex(
+                progress: progress(999), chapters: chapters), 2)
+        // 未开始/已听完/无进度不定位
+        XCTAssertNil(ListenBookDetailView.progressChapterIndex(
+            progress: progress(0), chapters: chapters))
+        XCTAssertNil(ListenBookDetailView.progressChapterIndex(
+            progress: progress(400, finished: true), chapters: chapters))
+        XCTAssertNil(ListenBookDetailView.progressChapterIndex(
+            progress: nil, chapters: chapters))
+        XCTAssertNil(ListenBookDetailView.progressChapterIndex(
+            progress: progress(50), chapters: []))
     }
 
     // MARK: - 首页快照缓存往返
