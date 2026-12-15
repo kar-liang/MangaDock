@@ -234,6 +234,7 @@ final class ListenPlayerEngine {
     /// 否则按服务器断点续播。
     func play(book: ABSBookDetail, account: ABSAccountStore.Account,
               startChapter: Int? = nil, resumeOverride: Double? = nil,
+              explicitStart: Double? = nil,
               forceTranscode: Bool = false) {
         endCurrentBook()
         if !forceTranscode { transcodeRetried = false }
@@ -294,7 +295,13 @@ final class ListenPlayerEngine {
                 diag("listen", "会话建立 《\(book.title)》 章节 \(self.chapters.count) 流 \(self.streams.count)\(session.isTranscoded ? "（转码）" : "（直链）") playMethod=\(session.playMethod) 首流 \(self.streams.first.map { ListenFailureDiagnostics.sanitized($0.url) } ?? "无") token=\(client.streamTokenDescription)")
 
                 let start: Double
-                if let startChapter, self.chapters.indices.contains(startChapter) {
+                if let explicitStart {
+                    // 用户明确点的落点（点字幕行/拖进度）原样用，
+                    // 不与服务器断点取大——取大是断点恢复的口径，
+                    // 用在点选上会把落点顶回旧进度（2026-12-15 反馈）
+                    start = min(max(0, explicitStart),
+                                self.duration > 0 ? self.duration : explicitStart)
+                } else if let startChapter, self.chapters.indices.contains(startChapter) {
                     start = self.chapters[startChapter].start
                 } else {
                     // 本地快照（冷启动恢复）与服务器断点取较大者，已听完回 0
@@ -442,7 +449,7 @@ final class ListenPlayerEngine {
             chapterIndex = ListenChapterMath.chapterIndex(forGlobalTime: target, chapters: chapters)
             saveSnapshot(force: true)
             updateNowPlaying()
-            if autoplay { reopenSession() }
+            if autoplay { reopenSession(explicitStart: target) }
             return
         }
         loadChapter(containing: target, autoplay: autoplay)
@@ -500,7 +507,7 @@ final class ListenPlayerEngine {
 
     // MARK: - 章节加载（偏移模式核心）
 
-    private func reopenSession() {
+    private func reopenSession(explicitStart: Double? = nil) {
         guard let bookId, let accountId,
               let account = accountStore.accounts.first(where: { $0.id == accountId })
         else { return }
@@ -512,7 +519,8 @@ final class ListenPlayerEngine {
                 let detail = try await client.item(id: bookId)
                 guard self.bookId == bookId else { return }
                 self.play(book: detail, account: account,
-                          resumeOverride: resumeAt > 0 ? resumeAt : nil)
+                          resumeOverride: resumeAt > 0 ? resumeAt : nil,
+                          explicitStart: explicitStart)
                 _ = title
             } catch {
                 guard self.bookId == bookId else { return }
@@ -557,7 +565,7 @@ final class ListenPlayerEngine {
             loadedStreamIndex = chapter.trackIndex
             pendingGlobalStart = global
         }
-        diag("listen", "切章 《\(bookTitle)》 第\(targetChapter + 1)章 \(chapter.title)")
+        diag("listen", "切章 《\(bookTitle)》 第\(targetChapter + 1)章 \(chapter.title) 目标=\(Int(global))s 流内=\(Int(itemTime))s 流起点=\(Int(stream.startOffset))s \(isTranscoded ? "转码" : "直链")")
         saveSnapshot(force: true)
         updateNowPlaying()
         maybePrefetchNextStream()
@@ -863,6 +871,12 @@ final class ListenPlayerEngine {
             DispatchQueue.main.async {
                 guard let self else { return }
                 MainActor.assumeIsolated {
+                    // 落点偏差诊断：远程流 seek 偶有估算误差，
+                    // 偏差大时记日志区分是落点问题还是字幕时间轴问题
+                    let landed = self.player.currentTime().seconds
+                    if landed.isFinite, abs(landed - seconds) > 1.5 {
+                        diag("listen", "seek 落点偏差 目标=\(Int(seconds))s 实际=\(Int(landed))s \(self.isTranscoded ? "转码" : "直链")")
+                    }
                     if thenPlay, self.wantsPlayback {
                         self.activateSessionAndPlay()
                     }
