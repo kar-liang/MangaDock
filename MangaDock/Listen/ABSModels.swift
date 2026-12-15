@@ -9,7 +9,7 @@ import Foundation
 
 // MARK: - 书库
 
-struct ABSLibrary: Decodable, Identifiable, Hashable {
+struct ABSLibrary: Codable, Identifiable, Hashable {
     let id: String
     let name: String
     let mediaType: String
@@ -24,7 +24,7 @@ struct ABSLibrariesResponse: Decodable {
 
 // MARK: - 书（列表形状）
 
-struct ABSBookListItem: Decodable, Identifiable, Hashable {
+struct ABSBookListItem: Codable, Identifiable, Hashable {
     let id: String
     let libraryId: String
     let media: Media
@@ -33,7 +33,7 @@ struct ABSBookListItem: Decodable, Identifiable, Hashable {
     /// 只有 items-in-progress 返回带这个（毫秒时间戳）
     let progressLastUpdate: Int64?
 
-    struct Media: Decodable, Hashable {
+    struct Media: Codable, Hashable {
         let metadata: Metadata
         let coverPath: String?
         let duration: Double?
@@ -42,7 +42,7 @@ struct ABSBookListItem: Decodable, Identifiable, Hashable {
         let size: Int64?
     }
 
-    struct Metadata: Decodable, Hashable {
+    struct Metadata: Codable, Hashable {
         let title: String
         let subtitle: String?
         let authorName: String?
@@ -53,6 +53,18 @@ struct ABSBookListItem: Decodable, Identifiable, Hashable {
 
         enum CodingKeys: String, CodingKey {
             case title, subtitle, authorName, narratorName, seriesName, publishedYear, description
+        }
+
+        init(title: String, subtitle: String?, authorName: String?,
+             narratorName: String?, seriesName: String?,
+             publishedYear: String?, description: String?) {
+            self.title = title
+            self.subtitle = subtitle
+            self.authorName = authorName
+            self.narratorName = narratorName
+            self.seriesName = seriesName
+            self.publishedYear = publishedYear
+            self.description = description
         }
 
         init(from decoder: Decoder) throws {
@@ -262,7 +274,10 @@ struct ABSBookDetail: Decodable, Identifiable, Hashable {
     var authorText: String { media.metadata.authors.map(\.name).joined(separator: "、") }
     var narratorText: String { media.metadata.narrators.joined(separator: "、") }
     var hasCover: Bool { media.coverPath != nil }
-    var totalDuration: Double { media.duration ?? 0 }
+    /// 总时长：服务器偶尔给 0（未算好），用章节时长求和兜底
+    var totalDuration: Double {
+        max(media.duration ?? 0, media.chapters.reduce(0) { $0 + $1.duration })
+    }
 }
 
 /// 章节：start/end 是整本时间轴上的秒。id 是从 0 起的序号，不是稳定主键，
@@ -341,7 +356,7 @@ struct ABSPlaySession: Decodable {
 
 // MARK: - 进度
 
-struct ABSProgress: Decodable, Hashable {
+struct ABSProgress: Codable, Hashable {
     let libraryItemId: String
     let duration: Double
     let progress: Double

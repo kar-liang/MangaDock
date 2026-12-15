@@ -148,6 +148,53 @@ final class ABSModelsTests: XCTestCase {
         }
     }
 
+    // MARK: - 详情页展示口径
+
+    func testTotalDurationFallsBackToChapterSum() throws {
+        let json = """
+        {"id":"i","libraryId":"l","media":{"metadata":{"title":"零时长书"},
+        "coverPath":null,"duration":0,
+        "chapters":[{"id":0,"start":0,"end":30,"title":"第1章"},
+                    {"id":1,"start":30,"end":75,"title":"第2章"}]}}
+        """
+        let detail = try JSONDecoder().decode(ABSBookDetail.self, from: Data(json.utf8))
+        XCTAssertEqual(detail.totalDuration, 75, accuracy: 0.001)
+    }
+
+    func testCleanDescriptionDecodesEntitiesAndTags() {
+        let raw = "&gt;&gt;好听 &amp; 燃<br>第二行<p>新段落</p><p>再一段</p>"
+        XCTAssertEqual(
+            ListenBookDetailView.cleanDescription(raw),
+            ">>好听 & 燃\n第二行新段落\n\n再一段")
+    }
+
+    // MARK: - 首页快照缓存往返
+
+    func testHomeCacheSnapshotRoundTrip() throws {
+        let item = ABSBookListItem(
+            id: "b1", libraryId: "l1",
+            media: .init(metadata: .init(
+                title: "剑来", subtitle: nil, authorName: "烽火戏诸侯",
+                narratorName: nil, seriesName: nil, publishedYear: "2020",
+                description: nil),
+                coverPath: "/covers/b1.jpg", duration: 3600,
+                numChapters: 10, numAudioFiles: 10, size: 123),
+            addedAt: 1, updatedAt: 2, progressLastUpdate: nil)
+        let snapshot = ListenHomeCache.Snapshot(
+            libraries: [ABSLibrary(id: "l1", name: "有声书", mediaType: "book", displayOrder: 1)],
+            inProgress: [.init(item: item, progress: ABSProgress(
+                libraryItemId: "b1", duration: 3600, progress: 0.5,
+                currentTime: 1800, isFinished: false, lastUpdate: 3))],
+            pages: ["l1": .init(items: [item], total: 1)])
+        let data = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(ListenHomeCache.Snapshot.self, from: data)
+        XCTAssertEqual(decoded.libraries.first?.name, "有声书")
+        XCTAssertEqual(decoded.inProgress.first?.item.title, "剑来")
+        XCTAssertEqual(decoded.inProgress.first?.progress?.currentTime, 1800)
+        XCTAssertEqual(decoded.pages["l1"]?.items.first?.authorName, "烽火戏诸侯")
+        XCTAssertEqual(decoded.pages["l1"]?.total, 1)
+    }
+
     // MARK: - 认证恢复顺序
 
     func testAuthRecoveryOrder() {

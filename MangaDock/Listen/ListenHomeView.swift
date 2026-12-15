@@ -4,6 +4,55 @@ import SwiftUI
 /// Yuan 2026-12-14 定）→ 书详情。多书库时顶部可切换，记住上次用的书库。
 /// 数据全部来自当前 ABS 账号；账号管理在资源库，这里只读。
 
+/// 听书首页本地快照：冷启动先显示上次的书库/继续收听/书单第一页，
+/// 再后台刷新——此前每次重开 App 都要等三路请求回来才有内容，
+/// 空白转圈约 1 秒（Yuan 2026-12-15 反馈）。快照按账号存
+/// Caches/listen-home/，封面另有 ListenCoverCache 两级缓存
+enum ListenHomeCache {
+    struct Snapshot: Codable {
+        var libraries: [ABSLibrary] = []
+        var inProgress: [CachedInProgress] = []
+        var pages: [String: CachedPage] = [:]
+    }
+
+    struct CachedInProgress: Codable {
+        var item: ABSBookListItem
+        var progress: ABSProgress?
+    }
+
+    struct CachedPage: Codable {
+        var items: [ABSBookListItem]
+        var total: Int
+    }
+
+    private static func fileURL(accountId: String) -> URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("listen-home", isDirectory: true)
+        return dir.appendingPathComponent("\(accountId).json")
+    }
+
+    static func load(accountId: String) -> Snapshot? {
+        guard let data = try? Data(contentsOf: fileURL(accountId: accountId)) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(Snapshot.self, from: data)
+    }
+
+    static func save(_ snapshot: Snapshot, accountId: String) {
+        let url = fileURL(accountId: accountId)
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func savePage(_ page: CachedPage, libraryId: String, accountId: String) {
+        var snapshot = load(accountId: accountId) ?? Snapshot()
+        snapshot.pages[libraryId] = page
+        save(snapshot, accountId: accountId)
+    }
+}
+
 @MainActor
 final class ListenLibraryStore: ObservableObject {
     struct InProgressBook: Identifiable {
@@ -22,6 +71,13 @@ final class ListenLibraryStore: ObservableObject {
     func load(account: ABSAccountStore.Account, force: Bool = false) async {
         guard force || loadedAccountId != account.id || libraries.isEmpty else { return }
         guard let client = ABSAccountStore.shared.client(for: account) else { return }
+        // 先上快照：冷启动立刻有内容，转圈只在无缓存时出现
+        if libraries.isEmpty, let snapshot = ListenHomeCache.load(accountId: account.id) {
+            libraries = snapshot.libraries
+            inProgress = snapshot.inProgress.map {
+                InProgressBook(item: $0.item, progress: $0.progress)
+            }
+        }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -43,6 +99,13 @@ final class ListenLibraryStore: ObservableObject {
                 }
                 .map { InProgressBook(item: $0, progress: progressById[$0.id]) }
             loadedAccountId = account.id
+            var snapshot = ListenHomeCache.load(accountId: account.id)
+                ?? ListenHomeCache.Snapshot()
+            snapshot.libraries = libraries
+            snapshot.inProgress = inProgress.map {
+                ListenHomeCache.CachedInProgress(item: $0.item, progress: $0.progress)
+            }
+            ListenHomeCache.save(snapshot, accountId: account.id)
             // 真实流量成功了，资源库卡片直接点绿，不再额外探测
             ABSStatusStore.shared.markOnline(account.id)
         } catch {
@@ -301,8 +364,14 @@ struct ListenBookGridSection: View {
         }
         .task(id: "\(library.id)-\(refreshToken)") {
             if loadedLibraryId != library.id {
-                items = []
-                total = 0
+                // 先上快照第一页，刷新在后台进行，不再空白转圈
+                if let page = ListenHomeCache.load(accountId: account.id)?.pages[library.id] {
+                    items = page.items
+                    total = page.total
+                } else {
+                    items = []
+                    total = 0
+                }
                 loadedLibraryId = library.id
             }
             await loadFirstPage(force: true)
@@ -336,7 +405,7 @@ struct ListenBookGridSection: View {
                 }
             }
             .padding(.horizontal)
-            if isLoading {
+            if isLoading && items.isEmpty {
                 HStack {
                     Spacer()
                     ProgressView()
@@ -428,6 +497,9 @@ struct ListenBookGridSection: View {
             page = target
             if replace {
                 items = result.items
+                ListenHomeCache.savePage(
+                    ListenHomeCache.CachedPage(items: result.items, total: result.total),
+                    libraryId: library.id, accountId: account.id)
             } else {
                 let known = Set(items.map(\.id))
                 items.append(contentsOf: result.items.filter { !known.contains($0.id) })
@@ -469,13 +541,18 @@ struct ListenBookDetailView: View {
     @State private var progress: ABSProgress?
     @State private var isLoading = false
     @State private var errorMessage: String?
+    /// 0 = 信息，1 = 章节（Yuan 2026-12-15 定：信息与章节分两页，
+    /// 不再一页长滚；听过一半的书默认落在章节页）
+    @State private var segment = 0
+    @State private var segmentInitialized = false
 
     var body: some View {
-        ScrollView {
+        Group {
             if let detail {
                 content(detail)
             } else if isLoading {
                 ProgressView("正在载入…").padding(.top, 60)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else if let errorMessage {
                 VStack(spacing: 12) {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -484,6 +561,7 @@ struct ListenBookDetailView: View {
                         .buttonStyle(.bordered)
                 }
                 .padding(.top, 60)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
         .navigationTitle(detail?.title ?? "")
@@ -495,18 +573,114 @@ struct ListenBookDetailView: View {
     }
 
     private func content(_ book: ABSBookDetail) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             header(book)
             playButton(book)
-            if let description = book.media.metadata.description, !description.isEmpty {
-                Text(description)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal)
+            segmentPicker
+            TabView(selection: $segment) {
+                infoPage(book).tag(0)
+                chapterPage(book).tag(1)
             }
-            chapterSection(book)
+            .tabViewStyle(.page(indexDisplayMode: .never))
         }
-        .padding(.vertical)
+        .padding(.top, 12)
+    }
+
+    /// 信息/章节切换（胶囊分段，照 DS 的样子只做两段）
+    private var segmentPicker: some View {
+        HStack(spacing: 0) {
+            ForEach(0..<2, id: \.self) { value in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { segment = value }
+                } label: {
+                    Text(value == 0 ? "信息" : "章节")
+                        .font(.subheadline.weight(segment == value ? .semibold : .regular))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(segment == value ? Color.white : Color.clear,
+                                    in: Capsule())
+                        .foregroundStyle(segment == value ? Color.black : Color.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Color.gray.opacity(0.15), in: Capsule())
+        .padding(.horizontal)
+    }
+
+    private func infoPage(_ book: ABSBookDetail) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                infoRows(book)
+                if let description = book.media.metadata.description,
+                   !description.isEmpty {
+                    Text("简介")
+                        .font(.headline)
+                    Text(Self.cleanDescription(description))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.bottom, 24)
+        }
+    }
+
+    private func infoRows(_ book: ABSBookDetail) -> some View {
+        let metadata = book.media.metadata
+        return VStack(alignment: .leading, spacing: 8) {
+            if !book.authorText.isEmpty { infoRow("作者", book.authorText) }
+            if !book.narratorText.isEmpty { infoRow("演播", book.narratorText) }
+            if let series = metadata.series.first {
+                infoRow("系列", series.name + (series.sequence.map { " · 第\($0)本" } ?? ""))
+            }
+            if let publisher = metadata.publisher, !publisher.isEmpty {
+                infoRow("出版社", publisher)
+            }
+            if let year = metadata.publishedYear, !year.isEmpty {
+                infoRow("出版年", year)
+            }
+            if !metadata.genres.isEmpty {
+                infoRow("分类", metadata.genres.joined(separator: "、"))
+            }
+            infoRow("章节", "\(book.media.chapters.count) 章")
+            infoRow("总时长", formatListenTime(book.totalDuration))
+        }
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(width: 56, alignment: .leading)
+            Text(value)
+                .font(.subheadline)
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// 简介清洗：ABS 简介常带 HTML 实体与标签（&gt;、<br> 等），
+    /// 直接显示会露出原文；实体解码 + 换行标签转换 + 其余标签去掉
+    static func cleanDescription(_ raw: String) -> String {
+        var text = raw
+        let entities: [(String, String)] = [
+            ("&gt;", ">"), ("&lt;", "<"), ("&quot;", "\""),
+            ("&#39;", "'"), ("&apos;", "'"), ("&nbsp;", " "),
+            ("&amp;", "&"),
+        ]
+        for (entity, replacement) in entities {
+            text = text.replacingOccurrences(of: entity, with: replacement)
+        }
+        text = text.replacingOccurrences(
+            of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: "(?i)</p>\\s*<p>", with: "\n\n", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: "<[^>]+>", with: "", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func header(_ book: ABSBookDetail) -> some View {
@@ -588,48 +762,97 @@ struct ListenBookDetailView: View {
         .padding(.horizontal)
     }
 
-    private func chapterSection(_ book: ABSBookDetail) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("章节")
-                .font(.headline)
-                .padding(.horizontal)
-                .padding(.bottom, 8)
-            if book.media.chapters.isEmpty {
-                Text("这本书没有章节信息，整本连续播放。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal)
-            }
-            ForEach(Array(book.media.chapters.enumerated()), id: \.offset) { index, chapter in
-                Button {
-                    engine.play(book: book, account: account, startChapter: index)
-                    onOpenPlayer()
-                } label: {
-                    HStack(spacing: 12) {
-                        Text("\(index + 1)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, alignment: .trailing)
-                        Text(chapter.title)
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Spacer()
-                        if engine.bookId == book.id, engine.chapterIndex == index {
-                            Image(systemName: "waveform")
-                                .foregroundStyle(Color.accentColor)
-                        } else {
-                            Text(formatListenTime(chapter.duration))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+    private func chapterPage(_ book: ABSBookDetail) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                if book.media.chapters.isEmpty {
+                    Text("这本书没有章节信息，整本连续播放。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                        .padding(.top, 12)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(book.media.chapters.enumerated()), id: \.offset) { index, chapter in
+                            chapterRow(book, index: index, chapter: chapter)
+                                .id(index)
                         }
                     }
-                    .padding(.horizontal)
-                    .padding(.vertical, 9)
-                    .contentShape(Rectangle())
+                    .padding(.bottom, 24)
                 }
-                .buttonStyle(.plain)
-                Divider().padding(.leading, 56)
             }
+            .overlay(alignment: .bottomTrailing) {
+                if engine.bookId == book.id {
+                    Button {
+                        locateCurrentChapter(proxy)
+                    } label: {
+                        Label("当前章", systemImage: "waveform")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(16)
+                }
+            }
+            .onAppear {
+                if engine.bookId == book.id { locateCurrentChapter(proxy) }
+            }
+            .onChange(of: segment) { _, newValue in
+                if newValue == 1, engine.bookId == book.id {
+                    locateCurrentChapter(proxy)
+                }
+            }
+        }
+    }
+
+    /// 滚到当前章：LazyVStack 远跳靠估算，重复 scrollTo 几次逼近
+    private func locateCurrentChapter(_ proxy: ScrollViewProxy) {
+        let target = engine.chapterIndex
+        Task { @MainActor in
+            for _ in 0..<4 {
+                proxy.scrollTo(target, anchor: .center)
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+    }
+
+    private func chapterRow(_ book: ABSBookDetail, index: Int,
+                            chapter: ABSChapter) -> some View {
+        let isCurrent = engine.bookId == book.id && engine.chapterIndex == index
+        return Button {
+            engine.play(book: book, account: account, startChapter: index)
+            onOpenPlayer()
+        } label: {
+            HStack(spacing: 12) {
+                Text("\(index + 1)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                    .frame(width: 36, alignment: .trailing)
+                Text(chapter.title)
+                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                    .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                    .lineLimit(1)
+                Spacer()
+                if isCurrent {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    Text(formatListenTime(chapter.duration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(isCurrent ? Color.accentColor.opacity(0.08) : Color.clear)
+        .overlay(alignment: .bottom) {
+            Divider().padding(.leading, 64)
         }
     }
 
@@ -643,6 +866,12 @@ struct ListenBookDetailView: View {
             detail = try await detailTask
             progress = try await progressTask
             errorMessage = nil
+            if !segmentInitialized {
+                segmentInitialized = true
+                if (progress?.currentTime ?? 0) > 0 || engine.bookId == bookId {
+                    segment = 1
+                }
+            }
         } catch {
             if detail == nil { errorMessage = error.localizedDescription }
         }

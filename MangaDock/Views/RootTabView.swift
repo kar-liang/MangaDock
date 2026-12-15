@@ -69,6 +69,7 @@ struct RootTabView: View {
         }
         .modifier(ListenAccessoryModifier(
             showPlayer: $showPlayer,
+            selection: selection,
             artworkTransitionID: Self.artworkTransitionID,
             namespace: playerNamespace))
         .fullScreenCover(isPresented: $showPlayer) {
@@ -99,6 +100,7 @@ struct RootTabView: View {
 /// tabViewBottomAccessory 是 iOS 26 API，必须分开写。
 private struct ListenAccessoryModifier: ViewModifier {
     @Binding var showPlayer: Bool
+    let selection: RootTab
     let artworkTransitionID: String
     let namespace: Namespace.ID
     @Environment(ListenPlayerEngine.self) private var listenEngine
@@ -106,8 +108,10 @@ private struct ListenAccessoryModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         // 没书时整个配件都不挂：iOS 26 的 tabViewBottomAccessory 内容为空
-        // 也会留一条空玻璃条（3.7 真机截图实证），必须按 hasBook 挂载
-        if listenEngine.hasBook {
+        // 也会留一条空玻璃条（3.7 真机截图实证），必须按 hasBook 挂载。
+        // 只在听书 Tab 显示（Yuan 2026-12-15 定）：配件不随 tabBar
+        // 隐藏而消失，挂在全局会压到漫画阅读页上
+        if listenEngine.hasBook && selection == .listen {
             if #available(iOS 26.0, *) {
                 content.tabViewBottomAccessory {
                     miniPlayer
