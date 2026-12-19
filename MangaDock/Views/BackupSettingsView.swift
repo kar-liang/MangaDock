@@ -23,6 +23,14 @@ struct BackupSettingsView: View {
 
     @State private var preRestoreURL: URL?
     @State private var preRestoreSummary: BackupSummary?
+    @State private var localBackups: [LocalBackup] = []
+
+    private struct LocalBackup: Identifiable {
+        var url: URL
+        var summary: BackupSummary?
+        var sizeText: String
+        var id: String { url.path }
+    }
 
     @State private var resultMessage: String?
     @State private var errorMessage: String?
@@ -58,10 +66,30 @@ struct BackupSettingsView: View {
             }
 
             Section {
+                ForEach(localBackups) { backup in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(backup.url.lastPathComponent)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        if let summary = backup.summary {
+                            Text("\(summary.createdAt.formatted(date: .abbreviated, time: .shortened)) · 服务器 \(summary.serverCount) 个 · 书架 \(summary.shelfCount) 本 · \(backup.sizeText)\(summary.encrypted ? " · 已加密" : "")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(backup.sizeText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("用这份恢复") {
+                            beginRestore(from: backup.url)
+                        }
+                        .font(.subheadline)
+                    }
+                }
                 Button {
                     showImporter = true
                 } label: {
-                    Label("导入备份文件恢复", systemImage: "square.and.arrow.down")
+                    Label("从其他位置导入备份文件", systemImage: "square.and.arrow.down")
                 }
                 if let preRestoreURL, let preRestoreSummary {
                     VStack(alignment: .leading, spacing: 4) {
@@ -79,7 +107,7 @@ struct BackupSettingsView: View {
             } header: {
                 Text("恢复")
             } footer: {
-                Text("恢复会覆盖当前全部数据（下载的章节文件不受影响）。覆盖前会自动把当前数据存为「恢复前备份」，误恢复可回滚。")
+                Text("上面列出的是 App 文档目录里的备份文件（导出时存到「漫画坞」文件夹的会出现在这里），点「用这份恢复」即可；备份在其他位置时用导入按钮选文件。恢复会覆盖当前全部数据（下载的章节文件不受影响），覆盖前会自动把当前数据存为「恢复前备份」，误恢复可回滚。")
             }
         }
         .navigationTitle("数据备份")
@@ -91,14 +119,17 @@ struct BackupSettingsView: View {
                       defaultFilename: exportFilename) { result in
             switch result {
             case .success:
+                refreshSummaries()
                 resultMessage = "备份文件已导出。"
             case .failure(let error):
                 errorMessage = "导出失败：\(error.localizedDescription)"
             }
             exportDocument = nil
         }
+        // .data 兜底：个别设备上 .json 的类型解析会让文件点不动，
+        // 放宽到全部文件后靠备份魔数校验把关
         .fileImporter(isPresented: $showImporter,
-                      allowedContentTypes: [.json]) { result in
+                      allowedContentTypes: [.json, .data]) { result in
             switch result {
             case .success(let url):
                 beginRestore(from: url)
@@ -171,6 +202,31 @@ struct BackupSettingsView: View {
     private func refreshSummaries() {
         currentSummary = BackupService.summary(
             of: BackupService.collect(), encrypted: false)
+        localBackups = BackupService.backupFiles(
+            in: BackupService.documentsDirectory()).map { url in
+            var summary: BackupSummary?
+            if let data = try? Data(contentsOf: url),
+               let info = try? BackupService.inspect(data),
+               !info.encrypted,
+               let payload = try? BackupService.decode(data, password: nil) {
+                summary = BackupService.summary(of: payload, encrypted: false)
+            } else if let data = try? Data(contentsOf: url),
+                      let info = try? BackupService.inspect(data),
+                      info.encrypted {
+                summary = BackupSummary(
+                    createdAt: (try? url.resourceValues(
+                        forKeys: [.contentModificationDateKey]))?
+                        .contentModificationDate ?? Date(),
+                    appVersion: "", serverCount: 0, shelfCount: 0,
+                    privateShelfCount: 0, recentCount: 0,
+                    absAccountCount: 0, encrypted: true)
+            }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            return LocalBackup(
+                url: url, summary: summary,
+                sizeText: ByteCountFormatter.string(
+                    fromByteCount: Int64(size), countStyle: .file))
+        }
         preRestoreURL = BackupService.latestPreRestoreSnapshot()
         if let preRestoreURL,
            let data = try? Data(contentsOf: preRestoreURL),
@@ -197,12 +253,14 @@ struct BackupSettingsView: View {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
+            AppLog.warn(.app, "备份恢复：读不到文件 \(url.lastPathComponent)")
             errorMessage = "读不到这个文件。"
             return
         }
         pendingData = data
         do {
             let info = try BackupService.inspect(data)
+            AppLog.info(.app, "备份恢复：已选 \(url.lastPathComponent)（\(data.count) 字节，加密=\(info.encrypted)，格式 v\(info.formatVersion)）")
             pendingEncrypted = info.encrypted
             if info.encrypted {
                 importPassword = ""

@@ -426,6 +426,33 @@ enum BackupService {
         defaults.removeObject(forKey: "mangadock.sync.lastSync")
     }
 
+    // MARK: 本机备份文件
+
+    /// 扫描目录里能认出的备份文件（导出到 App 文档目录的就在这里）。
+    /// 文件选择器的类型匹配在个别设备上会让 .json 点不动，
+    /// 这条路不依赖选择器，作为恢复的保底入口。
+    static func backupFiles(in directory: URL) -> [URL] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        return files
+            .filter { $0.pathExtension.lowercased() == "json" }
+            .filter { url in
+                guard let data = try? Data(contentsOf: url) else { return false }
+                return (try? inspect(data)) != nil
+            }
+            .sorted { lhs, rhs in
+                let l = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                let r = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                return l > r
+            }
+    }
+
+    static func documentsDirectory() -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
     // MARK: 恢复前备份
 
     static func preRestoreDirectory() -> URL {

@@ -174,6 +174,26 @@ final class BackupTests: XCTestCase {
         }
     }
 
+    func testBackupFilesScanFiltersByMagic() throws {
+        seedDefaults()
+        let payload = BackupService.collect(defaults: defaults, secrets: FakeSecrets())
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("backup-scan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let valid = dir.appendingPathComponent("MangaDock备份-1.json")
+        try BackupService.encode(payload, password: nil).write(to: valid)
+        let encrypted = dir.appendingPathComponent("MangaDock备份-2.json")
+        try BackupService.encode(payload, password: "pw").write(to: encrypted)
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("not-a-backup.json"))
+        try Data("x".utf8).write(to: dir.appendingPathComponent("note.txt"))
+
+        let found = BackupService.backupFiles(in: dir)
+        XCTAssertEqual(Set(found.map(\.lastPathComponent)),
+                       ["MangaDock备份-1.json", "MangaDock备份-2.json"])
+    }
+
     func testRejectsNonBackupAndFutureVersion() throws {
         XCTAssertThrowsError(try BackupService.inspect(Data("hello".utf8))) { error in
             XCTAssertEqual(error as? BackupError, .notABackup)
