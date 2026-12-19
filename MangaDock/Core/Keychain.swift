@@ -21,6 +21,20 @@ enum Keychain {
         return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
     }
 
+    /// 本服务下全部 account（备份恢复时清理残留秘密用）
+    static func allAccounts() -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var items: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess,
+              let attributes = items as? [[String: Any]] else { return [] }
+        return attributes.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+
     static func load(account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

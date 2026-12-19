@@ -25,6 +25,7 @@ final class BackupTests: XCTestCase {
         func setSecret(_ value: String?, for account: String) {
             values[account] = value
         }
+        func allAccounts() -> [String] { Array(values.keys) }
     }
 
     private func jsonData(_ object: Any) -> Data {

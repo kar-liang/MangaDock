@@ -182,6 +182,8 @@ enum BackupError: LocalizedError, Equatable {
 protocol BackupSecretStore {
     func secret(for account: String) -> String?
     func setSecret(_ value: String?, for account: String)
+    /// 当前存着的全部 account（恢复时删掉备份里没有的残留秘密）
+    func allAccounts() -> [String]
 }
 
 struct KeychainSecretStore: BackupSecretStore {
@@ -191,6 +193,10 @@ struct KeychainSecretStore: BackupSecretStore {
 
     func setSecret(_ value: String?, for account: String) {
         Keychain.save(value ?? "", account: account)
+    }
+
+    func allAccounts() -> [String] {
+        Keychain.allAccounts()
     }
 }
 
@@ -393,9 +399,9 @@ enum BackupService {
                       defaults: UserDefaults = .standard,
                       secrets: BackupSecretStore = KeychainSecretStore(),
                       now: Date = Date()) {
-        // 秘密：当前有、备份里没有的删掉；备份里的逐个写入
-        let currentDefaults = collectDefaultsOnly(defaults)
-        let staleAccounts = Set(secretAccounts(in: currentDefaults))
+        // 秘密：当前存着、备份里没有的删掉（覆盖语义，不留孤儿密码）；
+        // 备份里的逐个写入
+        let staleAccounts = Set(secrets.allAccounts())
             .subtracting(payload.secrets.keys)
         for account in staleAccounts {
             secrets.setSecret(nil, for: account)
@@ -418,17 +424,6 @@ enum BackupService {
         // 服务器上的旧载荷把恢复结果盖掉；下次推送会把恢复态推上去
         defaults.set(now, forKey: "mangadock.sync.updatedAt")
         defaults.removeObject(forKey: "mangadock.sync.lastSync")
-    }
-
-    private static func collectDefaultsOnly(_ defaults: UserDefaults) -> [String: PlistValue] {
-        var collected: [String: PlistValue] = [:]
-        for (key, value) in defaults.dictionaryRepresentation()
-        where isBackupKey(key) && !excludedKeys.contains(key) {
-            if let converted = PlistValue(value) {
-                collected[key] = converted
-            }
-        }
-        return collected
     }
 
     // MARK: 恢复前备份
