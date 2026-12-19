@@ -66,6 +66,17 @@ final class PrivacyStore: ObservableObject {
         entries = list
     }
 
+    /// 备份恢复后重读，并重新上锁（恢复出的私密书架不该是解锁态）
+    func reload() {
+        if let data = defaults.data(forKey: key),
+           let list = try? JSONDecoder().decode([ShelfEntry].self, from: data) {
+            entries = list
+        } else {
+            entries = []
+        }
+        unlocked = false
+    }
+
     // MARK: - FaceID / passcode
 
     @MainActor

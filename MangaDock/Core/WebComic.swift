@@ -112,6 +112,16 @@ final class WebComicStore: ObservableObject {
               let list = try? JSONDecoder().decode([WebComicSource].self, from: data) else { return }
         sources = list
     }
+
+    /// 备份恢复后重读（键被删时清空）
+    func reload() {
+        if let data = UserDefaults.standard.data(forKey: key),
+           let list = try? JSONDecoder().decode([WebComicSource].self, from: data) {
+            sources = list
+        } else {
+            sources = []
+        }
+    }
 }
 
 // MARK: - Parser

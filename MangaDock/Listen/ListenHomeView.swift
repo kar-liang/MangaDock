@@ -227,6 +227,13 @@ struct ListenHomeView: View {
                 .string(forKey: lastLibraryKey(accountId: account.id))
             await store.load(account: account)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .backupDidRestore)) { _ in
+            // 备份恢复后账号/书库可能已换，强制重拉（快照已随恢复更新）
+            selectedLibraryId = UserDefaults.standard
+                .string(forKey: lastLibraryKey(accountId: account.id))
+            refreshToken += 1
+            Task { await store.load(account: account, force: true) }
+        }
     }
 
     /// 书单区：默认直达当前书库的书，不再多点一步进书库

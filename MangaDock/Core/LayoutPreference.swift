@@ -20,6 +20,11 @@ final class LayoutPreference {
         map = (defaults.dictionary(forKey: mapKey) as? [String: String]) ?? [:]
     }
 
+    /// 备份恢复后重读文件夹布局记忆
+    func reload() {
+        map = (defaults.dictionary(forKey: mapKey) as? [String: String]) ?? [:]
+    }
+
     var defaultMode: LayoutMode {
         get { LayoutMode(rawValue: defaults.string(forKey: defaultKey) ?? "") ?? .grid }
         set { defaults.set(newValue.rawValue, forKey: defaultKey) }

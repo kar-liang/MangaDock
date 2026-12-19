@@ -40,6 +40,19 @@ final class ABSAccountStore: ObservableObject {
         if activeAccountId == nil { activeAccountId = accounts.first?.id }
     }
 
+    /// 备份恢复后重读账号列表，并清掉凭据熔断标记
+    func reload() {
+        if let data = defaults.data(forKey: accountsKey),
+           let list = try? JSONDecoder().decode([Account].self, from: data) {
+            accounts = list
+        } else {
+            accounts = []
+        }
+        activeAccountId = defaults.string(forKey: activeKey)
+        if activeAccountId == nil { activeAccountId = accounts.first?.id }
+        authFailedIds.removeAll()
+    }
+
     var activeAccount: Account? {
         accounts.first { $0.id == activeAccountId } ?? accounts.first
     }

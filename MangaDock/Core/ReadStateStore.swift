@@ -79,6 +79,16 @@ final class ReadStateStore: ObservableObject {
         marks = dict
     }
 
+    /// 备份恢复后重读（键被删时清空）
+    func reload() {
+        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+           let dict = try? JSONDecoder().decode([String: Bool].self, from: data) {
+            marks = dict
+        } else {
+            marks = [:]
+        }
+    }
+
     private func save() {
         if let data = try? JSONEncoder().encode(marks) {
             UserDefaults.standard.set(data, forKey: defaultsKey)

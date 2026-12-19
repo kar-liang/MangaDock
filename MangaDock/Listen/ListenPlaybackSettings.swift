@@ -106,11 +106,11 @@ final class ListenSleepPolicy {
 @MainActor
 @Observable
 final class ListenPlaybackSettingsStore {
-    private(set) var global: ListenPlaybackSettings
+    private(set) var global: ListenPlaybackSettings = ListenPlaybackSettings()
     /// 按书的倍速记忆：bookId → speed
-    private(set) var bookSpeeds: [String: Double]
-    private(set) var sleepPreset: ListenSleepRequest
-    private(set) var preloadNext: Bool
+    private(set) var bookSpeeds: [String: Double] = [:]
+    private(set) var sleepPreset: ListenSleepRequest = ListenSleepRequest()
+    private(set) var preloadNext: Bool = true
 
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -121,6 +121,15 @@ final class ListenPlaybackSettingsStore {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        loadValues()
+    }
+
+    /// 备份恢复后重读全部听书设置
+    func reload() {
+        loadValues()
+    }
+
+    private func loadValues() {
         let decoder = JSONDecoder()
         if let data = defaults.data(forKey: Self.globalKey),
            let value = try? decoder.decode(ListenPlaybackSettings.self, from: data) {

@@ -30,6 +30,12 @@ struct SettingsHomeView: View {
                     row(icon: "arrow.triangle.2.circlepath", title: "多设备同步", detail: syncSummary)
                 }
 
+                NavigationLink {
+                    BackupSettingsView()
+                } label: {
+                    row(icon: "archivebox", title: "数据备份", detail: nil)
+                }
+
                 // value-based on purpose: the private shelf pushes the reader
                 // with value links, and that only composes from a value push.
                 NavigationLink(value: NavTarget.privateShelf) {

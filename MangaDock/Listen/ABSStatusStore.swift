@@ -45,6 +45,14 @@ final class ABSStatusStore: ObservableObject {
         lastProbeAt.removeValue(forKey: id)
     }
 
+    /// 备份恢复后全部状态作废，下次进资源库重新探测
+    func resetAll() {
+        statuses = [:]
+        probing = []
+        lastProbeAt = [:]
+        failureCounts = [:]
+    }
+
     func probe(accounts: [ABSAccountStore.Account], force: Bool) async {
         for account in accounts {
             await probe(account, force: force)

@@ -74,16 +74,34 @@ final class AppStore: ObservableObject {
         }
     }
 
-    @Published var serverURL: String
-    @Published var username: String
-    @Published var password: String
+    @Published var serverURL: String = ""
+    @Published var username: String = ""
+    @Published var password: String = ""
     /// 显示名称（选填，抽屉/书架标题会用它）
-    @Published var serverDisplayName: String
-    @Published var recent: [RecentEntry]
+    @Published var serverDisplayName: String = ""
+    @Published var recent: [RecentEntry] = []
     /// 后端类型：WebDAV 目录树，或者 Komga 的 REST API
-    @Published var serverKindRaw: String
+    @Published var serverKindRaw: String = ServerKind.webdav.rawValue
 
     init() {
+        loadState()
+
+        // Shelf changes (add/remove) trigger a debounced sync push.
+        NotificationCenter.default.addObserver(
+            forName: .shelfDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleSyncPush()
+            }
+        }
+    }
+
+    /// 备份恢复后从 UserDefaults 重新读当前账号与最近阅读
+    func reloadFromDefaults() {
+        loadState()
+    }
+
+    private func loadState() {
         let d = UserDefaults.standard
         let kind = ServerKind(rawValue: d.string(forKey: Keys.serverKind) ?? "") ?? .webdav
         serverKindRaw = kind.rawValue
@@ -127,14 +145,6 @@ final class AppStore: ObservableObject {
             recent = []
         }
 
-        // Shelf changes (add/remove) trigger a debounced sync push.
-        NotificationCenter.default.addObserver(
-            forName: .shelfDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.scheduleSyncPush()
-            }
-        }
     }
 
     // MARK: - Sync

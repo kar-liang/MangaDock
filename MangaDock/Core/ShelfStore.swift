@@ -114,4 +114,14 @@ final class ShelfStore: ObservableObject {
               let list = try? JSONDecoder().decode([ShelfEntry].self, from: data) else { return }
         entries = list
     }
+
+    /// 备份恢复后重读（键被删时清空，不留旧数据）
+    func reload() {
+        if let data = defaults.data(forKey: storageKey),
+           let list = try? JSONDecoder().decode([ShelfEntry].self, from: data) {
+            entries = list
+        } else {
+            entries = []
+        }
+    }
 }

@@ -172,4 +172,12 @@ final class SeriesUpdateStore: ObservableObject {
         }
         recompute()
     }
+
+    /// 备份恢复后重读（先清旧值，键被删时不留残留）
+    func reload() {
+        seenCounts = [:]
+        latestCounts = [:]
+        lastCheckAt = nil
+        load()
+    }
 }
