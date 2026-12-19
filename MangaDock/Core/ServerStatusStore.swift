@@ -34,6 +34,15 @@ final class ServerStatusStore: ObservableObject {
 
     func status(for id: String) -> Status { statuses[id] ?? .unknown }
 
+    /// 备份恢复后调用：账号与凭据可能已换，旧的熔断/退避状态作废，
+    /// 恢复出的凭据重新获得自动探测机会（与 ABSStatusStore.resetAll 同口径）
+    func resetAll() {
+        statuses = [:]
+        probing = []
+        lastProbeAt = [:]
+        failureStreak = [:]
+    }
+
     /// 正常流量（打开服务器浏览页等）成功了，直接点绿并刷新节流时钟。
     func markOnline(_ id: String) {
         statuses[id] = .online

@@ -17,6 +17,9 @@ struct BackupSettingsView: View {
     @State private var pendingEncrypted = false
     @State private var importPassword = ""
     @State private var showPasswordPrompt = false
+    /// 密码页点「继续」后暂存的密码：等 sheet 完全收起再解码，
+    /// 否则紧接着弹的确认/错误 alert 会被 sheet 的收起动画吞掉
+    @State private var passwordToDecode: String?
     @State private var pendingPayload: BackupPayload?
     @State private var pendingSummary: BackupSummary?
     @State private var showRestoreConfirm = false
@@ -71,8 +74,13 @@ struct BackupSettingsView: View {
                         Text(backup.url.lastPathComponent)
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
-                        if let summary = backup.summary {
-                            Text("\(summary.createdAt.formatted(date: .abbreviated, time: .shortened)) · 服务器 \(summary.serverCount) 个 · 书架 \(summary.shelfCount) 本 · \(backup.sizeText)\(summary.encrypted ? " · 已加密" : "")")
+                        if let summary = backup.summary, summary.encrypted {
+                            // 加密备份不解码就看不到内容，别显示假的 0 个/0 本
+                            Text("\(summary.createdAt.formatted(date: .abbreviated, time: .shortened)) · 已加密 · \(backup.sizeText)（输入密码后显示内容）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if let summary = backup.summary {
+                            Text("\(summary.createdAt.formatted(date: .abbreviated, time: .shortened)) · 服务器 \(summary.serverCount) 个 · 书架 \(summary.shelfCount) 本 · \(backup.sizeText)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
@@ -137,7 +145,12 @@ struct BackupSettingsView: View {
                 errorMessage = "读取文件失败：\(error.localizedDescription)"
             }
         }
-        .sheet(isPresented: $showPasswordPrompt) {
+        .sheet(isPresented: $showPasswordPrompt, onDismiss: {
+            if let password = passwordToDecode {
+                passwordToDecode = nil
+                decodePending(password: password)
+            }
+        }) {
             passwordPrompt
         }
         .alert("覆盖恢复？", isPresented: $showRestoreConfirm) {
@@ -185,8 +198,8 @@ struct BackupSettingsView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("继续") {
+                        passwordToDecode = importPassword
                         showPasswordPrompt = false
-                        decodePending(password: importPassword)
                     }
                     .disabled(importPassword.isEmpty)
                 }
@@ -308,7 +321,10 @@ struct BackupSettingsView: View {
         BackupService.reloadAllStores(appStore: store)
         clearPending()
         refreshSummaries()
-        resultMessage = "恢复完成，数据已刷新。覆盖前的数据已存为「恢复前备份」，在本页下方可回滚。"
+        // 等确认 alert 收起后再弹完成提示，避免两个 alert 抢呈现
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            resultMessage = "恢复完成，数据已刷新。覆盖前的数据已存为「恢复前备份」，在本页下方可回滚。"
+        }
     }
 
     private func clearPending() {

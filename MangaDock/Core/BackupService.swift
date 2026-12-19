@@ -525,6 +525,7 @@ extension BackupService {
         LayoutPreference.shared.reload()
         ABSAccountStore.shared.reload()
         ABSStatusStore.shared.resetAll()
+        ServerStatusStore.shared.resetAll()
         ListenPlayerEngine.shared.settings.reload()
         ListenPlayerEngine.shared.restoreLastSession()
         NotificationCenter.default.post(name: .backupDidRestore, object: nil)
