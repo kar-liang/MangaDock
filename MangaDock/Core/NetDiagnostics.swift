@@ -62,6 +62,15 @@ enum NetDiagnostics {
         return URL(string: text)
     }
 
+    /// 把地址的 scheme 换成指定值，其余部分（主机/端口/路径）不变。
+    /// 诊断靠它保证标着 HTTPS 的两项真的探 https——此前直接探原地址，
+    /// 添加页 https 开关关着时三项探的全是 http，结果一模一样没有区分度。
+    static func withScheme(_ url: URL, _ scheme: String) -> URL? {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.scheme = scheme
+        return components?.url
+    }
+
     static func run(_ rawURL: String) async -> [Result] {
         guard let base = normalize(rawURL) else {
             return [Result(title: "地址", detail: "地址为空或格式不对", ok: false)]
@@ -69,17 +78,17 @@ enum NetDiagnostics {
 
         var results: [Result] = []
 
-        // 1) Same rules as the app right now.
-        results.append(await probe(base, label: "HTTPS · 按当前设置", forceAllow: nil))
+        // 1) HTTPS with the app's strict certificate validation.
+        if let httpsURL = withScheme(base, "https") {
+            results.append(await probe(httpsURL, label: "HTTPS · 按当前设置", forceAllow: nil))
 
-        // 2) Ignore certificate validation entirely — proves whether the cert
-        //    is the blocker or the handshake fails for another reason.
-        results.append(await probe(base, label: "HTTPS · 强制忽略证书", forceAllow: true))
+            // 2) Ignore certificate validation entirely — proves whether the cert
+            //    is the blocker or the handshake fails for another reason.
+            results.append(await probe(httpsURL, label: "HTTPS · 强制忽略证书", forceAllow: true))
+        }
 
         // 3) Plain HTTP on the same host/port.
-        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
-        components?.scheme = "http"
-        if let httpURL = components?.url {
+        if let httpURL = withScheme(base, "http") {
             results.append(await probe(httpURL, label: "HTTP · 同端口", forceAllow: nil))
         }
 

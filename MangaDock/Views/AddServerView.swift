@@ -303,7 +303,7 @@ struct AddServerView: View {
             return "405 说明这个地址不是 WebDAV 服务，检查是不是填成了网页后台的地址。"
         }
         if joined.contains("TLS") {
-            return "证书这一层没过：自签名证书先去设置里开「信任自签名证书」，或用下面的连接诊断看细节。"
+            return "证书这一层没过：自签名证书不被接受，给服务器配正规证书（域名证书或反代）后用 https，或用下面的连接诊断看细节。"
         }
         return nil
     }

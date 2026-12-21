@@ -48,8 +48,8 @@ targets:
         PRODUCT_NAME: MangaDock
         PRODUCT_BUNDLE_IDENTIFIER: com.karliang.mangadock
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "3.38"
-        CURRENT_PROJECT_VERSION: "174"
+        MARKETING_VERSION: "3.39"
+        CURRENT_PROJECT_VERSION: "175"
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: Support/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -78,8 +78,10 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSAppTransportSecurity:
+          # 只留 NSAllowsArbitraryLoads，不要再加 NSAllowsLocalNetworking：
+          # 后者一出现系统就忽略前者（iOS 10 起的规则），ATS 回落默认只放行
+          # 局域网段明文，Tailscale 的 100.64/10 地址会被拦（-1022，3.39 修）。
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: 漫画坞需要访问局域网中的 WebDAV 服务器来读取你的漫画文件。
         NSPhotoLibraryAddUsageDescription: 用于保存你从漫画里分享的页面。
         NSFaceIDUsageDescription: 用于解锁隐私空间，验证是你本人后才会显示隐藏的漫画。

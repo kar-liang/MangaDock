@@ -63,7 +63,7 @@ enum NetErrorText {
             case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
                  .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot,
                  .clientCertificateRejected, .clientCertificateRequired:
-                return "TLS 握手失败（\(code)）。若「信任自签名证书」已开仍失败，多半是服务器 TLS 版本/加密套件过旧，或者这个端口不是 HTTPS。"
+                return "TLS 握手失败（\(code)）。自签名证书不被接受：给服务器配正规证书（域名证书或反代）后用 https；若证书没问题，多半是服务器 TLS 版本/加密套件过旧，或者这个端口不是 HTTPS。"
             case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
                 return "连不上服务器（\(code)）。核对地址和端口；域名解析是否只有 IPv6、当前网络是否支持。"
             case .timedOut:
@@ -71,7 +71,7 @@ enum NetErrorText {
             case .networkConnectionLost:
                 return "连接被中断（\(code)），重试一次。"
             case .appTransportSecurityRequiresSecureConnection:
-                return "被 ATS 拦了（\(code)），换 https 或检查反代。"
+                return "被 ATS 拦了（\(code)）：系统不允许这个地址走 http，换 https 或检查地址。"
             default:
                 return "\(code)：\(urlError.localizedDescription)"
             }

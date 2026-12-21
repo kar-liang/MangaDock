@@ -71,4 +71,27 @@ final class ServerProbeLogicTests: XCTestCase {
         XCTAssertEqual(parts.port, "8443")
         XCTAssertEqual(parts.path, "/komga")
     }
+
+    // MARK: - 连接诊断地址构造
+
+    func testDiagnosticsWithScheme() {
+        // 诊断标着 HTTPS 的两项必须真探 https：添加页填的是 http 地址时，
+        // 换 scheme 后主机/端口/路径保持不变（3.39 修：此前三项探的全是 http）
+        let http = URL(string: "http://100.88.56.30:5005/dav")!
+        XCTAssertEqual(NetDiagnostics.withScheme(http, "https")?.absoluteString,
+                       "https://100.88.56.30:5005/dav")
+        XCTAssertEqual(NetDiagnostics.withScheme(http, "http")?.absoluteString,
+                       "http://100.88.56.30:5005/dav")
+        let https = URL(string: "https://example.com:8443/komga")!
+        XCTAssertEqual(NetDiagnostics.withScheme(https, "http")?.absoluteString,
+                       "http://example.com:8443/komga")
+    }
+
+    func testDiagnosticsNormalize() {
+        XCTAssertEqual(NetDiagnostics.normalize("192.168.1.10:5005")?.absoluteString,
+                       "https://192.168.1.10:5005")
+        XCTAssertEqual(NetDiagnostics.normalize("http://192.168.1.10:5005/")?.absoluteString,
+                       "http://192.168.1.10:5005")
+        XCTAssertNil(NetDiagnostics.normalize("  "))
+    }
 }
