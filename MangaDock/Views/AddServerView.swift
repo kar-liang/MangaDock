@@ -269,6 +269,7 @@ struct AddServerView: View {
                                                    : Color(.tertiarySystemFill),
                                     in: Capsule())
                         .foregroundStyle(port == chip.1 ? Color.accentColor : .secondary)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }

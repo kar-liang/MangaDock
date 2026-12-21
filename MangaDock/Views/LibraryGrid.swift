@@ -213,6 +213,8 @@ struct CoverTile: View {
                 .multilineTextAlignment(.leading)
                 .foregroundColor(.primary)
         }
+        // 整格可点：标题右侧和行间空白不补命中形状会点不动
+        .contentShape(Rectangle())
     }
 }
 

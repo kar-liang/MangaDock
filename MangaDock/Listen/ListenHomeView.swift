@@ -325,6 +325,8 @@ struct ListenHomeView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        // 整卡可点：标题右侧和行间空白不补命中形状会点不动
+        .contentShape(Rectangle())
     }
 
     private func coverURL(account: ABSAccountStore.Account,
@@ -442,6 +444,8 @@ struct ListenBookGridSection: View {
                     .lineLimit(1)
             }
         }
+        // 整格可点：标题右侧和行间空白不补命中形状会点不动
+        .contentShape(Rectangle())
     }
 
     private func searchList(_ results: [ABSBookDetail]) -> some View {
@@ -613,8 +617,12 @@ struct ListenBookDetailView: View {
                         .background(segment == value ? Color.white : Color.clear,
                                     in: Capsule())
                         .foregroundStyle(segment == value ? Color.black : Color.secondary)
+                        // 未选中段背景是透明色，不补命中形状的话只有
+                        // 文字本身能点（Yuan 2026-12-21 真机报的空白无响应）
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(segment == value ? .isSelected : [])
             }
         }
         .padding(3)

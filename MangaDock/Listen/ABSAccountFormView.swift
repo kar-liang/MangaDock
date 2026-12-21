@@ -125,6 +125,7 @@ struct ABSAccountFormView: View {
                 .background(port == value ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill),
                             in: Capsule())
                 .foregroundStyle(port == value ? Color.accentColor : .secondary)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }

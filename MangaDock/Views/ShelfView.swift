@@ -243,6 +243,8 @@ struct ShelfView: View {
                 .foregroundColor(source.hasProgress ? .orange : .secondary)
                 .lineLimit(1)
         }
+        // 整格可点：标题右侧和行间空白不补命中形状会点不动
+        .contentShape(Rectangle())
     }
 
     private func progressFraction(_ source: WebComicSource) -> CGFloat {

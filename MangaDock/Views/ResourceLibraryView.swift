@@ -6,6 +6,11 @@ import SwiftUI
 /// 源一多就切不过来，也看不出「我到底加了几台服务器」。现在页面只负责「有哪些资源」，
 /// 点卡片才进到那台服务器自己的浏览页（`AccountBrowserView`）。
 struct ResourceLibraryView: View {
+    /// 点听书服务器卡后跳到听书 Tab。听书标签被关掉时由 RootTabView
+    /// 传 nil，这里退回弹提示告诉用户去哪打开（Yuan 2026-12-21 定：
+    /// 点有声书服务器直接跳听书页，不要只弹一句提示）
+    var onGoToListen: (() -> Void)? = nil
+
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var statusStore = ServerStatusStore.shared
     @ObservedObject private var absAccounts = ABSAccountStore.shared
@@ -18,6 +23,8 @@ struct ResourceLibraryView: View {
     @State private var sheet: SheetTarget?
     /// 新增保存成功后要直达的账号，等 sheet 收起再推页
     @State private var pendingOpenID: String?
+    /// 新增听书服务器保存成功后，等 sheet 收起再跳听书 Tab
+    @State private var pendingGoToListen = false
     /// 等待确认删除的账号
     @State private var pendingDelete: AppStore.AccountRef?
     @State private var pendingDeleteABS: ABSAccountStore.Account?
@@ -158,7 +165,7 @@ struct ResourceLibraryView: View {
                 case .addABS:
                     ABSAccountFormView { id in
                         absAccounts.setActive(id)
-                        showToast("听书服务器已添加，去「听书」页听")
+                        pendingGoToListen = true
                     }
                 case .editABS(let account):
                     ABSAccountFormView(editing: account) { _ in
@@ -230,7 +237,21 @@ struct ResourceLibraryView: View {
             path.append(.account(account))
         }
         pendingOpenID = nil
+        if pendingGoToListen {
+            pendingGoToListen = false
+            goToListen(fallbackPrefix: "听书服务器已添加。")
+        }
         Task { await statusStore.probe(accounts: all, store: store, force: false) }
+    }
+
+    /// 跳听书 Tab；标签被关掉时弹提示说明去哪打开（带上已切换的结果，
+    /// 不然点了没跳走会以为没切成功）。
+    private func goToListen(fallbackPrefix: String) {
+        if let onGoToListen {
+            onGoToListen()
+        } else {
+            showToast("\(fallbackPrefix)听书标签在设置里关着，去「设置 → 阅读与显示 → 底栏标签」打开「听书」")
+        }
     }
 
     // MARK: - 听书服务器（Audiobookshelf）
@@ -246,7 +267,7 @@ struct ResourceLibraryView: View {
                     ForEach(absAccounts.accounts) { account in
                         Button {
                             absAccounts.setActive(account.id)
-                            showToast("已切到「\(account.title)」，去「听书」页听")
+                            goToListen(fallbackPrefix: "已切到「\(account.title)」。")
                         } label: {
                             ABSResourceCard(
                                 account: account,
@@ -312,6 +333,7 @@ struct ResourceLibraryView: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -457,6 +479,7 @@ private struct ABSResourceCard: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }
 
@@ -548,5 +571,6 @@ private struct ResourceCard: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }

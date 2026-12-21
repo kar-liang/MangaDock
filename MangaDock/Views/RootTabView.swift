@@ -58,7 +58,9 @@ struct RootTabView: View {
             }
             if showFiles {
                 Tab("资源库", systemImage: "square.stack.3d.up.fill", value: RootTab.files) {
-                    ResourceLibraryView()
+                    // 听书标签不可见时传 nil，资源库那边退回弹提示
+                    ResourceLibraryView(onGoToListen: listenVisible
+                                        ? { selection = .listen } : nil)
                 }
             }
             Tab("设置", systemImage: "gearshape.fill", value: RootTab.settings) {
