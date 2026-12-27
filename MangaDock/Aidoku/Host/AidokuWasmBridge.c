@@ -123,6 +123,10 @@ int aidoku_wasm_link_import(AidokuWasm *wasm,
                             int32_t importId,
                             char *errBuf,
                             uint32_t errBufSize) {
+    if (!wasm || !moduleName || !functionName || !signature) {
+        writeErr(errBuf, errBufSize, "null argument");
+        return -1;
+    }
     if (wasm->slotCount >= AIDOKU_MAX_IMPORTS) {
         writeErr(errBuf, errBufSize, "too many imports");
         return -1;
@@ -154,6 +158,10 @@ int aidoku_wasm_link_import(AidokuWasm *wasm,
 }
 
 int aidoku_wasm_load(AidokuWasm *wasm, char *errBuf, uint32_t errBufSize) {
+    if (!wasm) {
+        writeErr(errBuf, errBufSize, "null runtime");
+        return -1;
+    }
     if (wasm->loaded) return 0;
     M3Result result = m3_LoadModule(wasm->runtime, wasm->module);
     if (result) {
@@ -171,6 +179,10 @@ int aidoku_wasm_call(AidokuWasm *wasm,
                      int32_t *outResult,
                      char *errBuf,
                      uint32_t errBufSize) {
+    if (!wasm || !functionName || (argc > 0 && !args)) {
+        writeErr(errBuf, errBufSize, "null argument");
+        return -1;
+    }
     IM3Function function = NULL;
     M3Result result = m3_FindFunction(&function, wasm->runtime, functionName);
     if (result || !function) {
@@ -213,6 +225,10 @@ int aidoku_wasm_call(AidokuWasm *wasm,
 }
 
 uint8_t *aidoku_wasm_memory(AidokuWasm *wasm, uint32_t *outSize) {
+    if (!wasm) {
+        if (outSize) *outSize = 0;
+        return NULL;
+    }
     size_t size = 0;
     uint8_t *memory = m3_GetMemory(wasm->module, &size, 0);
     if (outSize) *outSize = (uint32_t)size;

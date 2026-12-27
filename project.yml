@@ -54,8 +54,8 @@ targets:
         PRODUCT_NAME: MangaDock
         PRODUCT_BUNDLE_IDENTIFIER: com.karliang.mangadock
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "3.41"
-        CURRENT_PROJECT_VERSION: "177"
+        MARKETING_VERSION: "3.42"
+        CURRENT_PROJECT_VERSION: "178"
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: Support/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -63,6 +63,12 @@ targets:
         # Aidoku WASM 桥接（C）：Swift 只见 AidokuWasmBridge.h，
         # Wasm3 源码在 MangaDock/Aidoku/Host/wasm3/（vendor，MIT）。
         SWIFT_OBJC_BRIDGING_HEADER: MangaDock/Aidoku/Host/Aidoku-Bridging-Header.h
+        # 关掉 Wasm3 的 guarded memory：它在 arm64 上默认开，要 mmap
+        # 8GiB 级 arena + 装 SIGSEGV/SIGBUS handler + siglongjmp 跳出
+        # 解释器，这套在 iOS 真机未验证，3.41 点进图源闪退的头号嫌疑。
+        # 关掉后恢复逐条 load/store 边界检查（性能对漫画源无感），
+        # guest 内存走普通 realloc。Linux 上已验证关掉后全流程照常。
+        OTHER_CFLAGS: "$(inherited) -Dd_m3GuardedMemory=0"
     dependencies:
       - package: KSPlayer
       - package: SwiftSoup

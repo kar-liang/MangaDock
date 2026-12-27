@@ -132,6 +132,7 @@ final class AidokuSourceStore: ObservableObject {
         else {
             throw AidokuError.message("图源未安装")
         }
+        AppLog.breadcrumb(.aidoku, "创建图源 runner \(source.name)（\(sourceID)）")
         let runner = AidokuSourceRunner(source: source)
         runners[sourceID] = runner
         return runner

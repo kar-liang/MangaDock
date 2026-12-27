@@ -79,6 +79,7 @@ struct AidokuSourceBrowseView: View {
             }
         }
         .task {
+            AppLog.breadcrumb(.aidoku, "进入图源浏览页 \(source.name)（\(source.id)）")
             // 只在首次出现时加载；从详情页返回不要把列表和滚动位置刷掉
             if entries.isEmpty && !isLoading && errorMessage == nil {
                 await reload()

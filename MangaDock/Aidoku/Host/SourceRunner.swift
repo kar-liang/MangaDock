@@ -18,9 +18,9 @@ final class AidokuSourceRunner {
     private let wasmURL: URL
     private let baseURLString: String?
     private let context: AidokuHostContext
-    private let queue: DispatchQueue
+    private let executor: AidokuWasmExecutor
 
-    // 以下只在 queue 上访问
+    // 以下只在 executor 线程上访问
     private var wasm: OpaquePointer?
     private var wasmBytes: UnsafeMutablePointer<UInt8>?
     private var wasmByteCount = 0
@@ -34,12 +34,15 @@ final class AidokuSourceRunner {
         self.wasmURL = source.wasmURL
         self.baseURLString = source.baseURLString
         self.context = AidokuHostContext(sourceID: source.id)
-        self.queue = DispatchQueue(label: "mangadock.aidoku.\(source.id)")
+        self.executor = AidokuWasmExecutor(name: "mangadock.aidoku.\(source.id)")
         imageCache.countLimit = 64
         imageCache.totalCostLimit = 80 * 1024 * 1024
     }
 
     deinit {
+        // 先停执行线程再释放 runtime：deinit 能走到说明没有排队/运行中
+        // 的 job 持有 self（job 闭包捕获 runner），线程此时空闲。
+        executor.shutdown()
         if let wasm {
             aidoku_wasm_free(wasm)
         }
@@ -222,12 +225,12 @@ final class AidokuSourceRunner {
         }
     }
 
-    // MARK: - 队列与 WASM 调用（以下只在 queue 上执行）
+    // MARK: - 执行线程与 WASM 调用（以下只在 executor 线程上执行）
 
     private func run<T>(_ work: @escaping (AidokuSourceRunner) throws -> T)
         async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            executor.submit {
                 do {
                     try self.ensureLoaded()
                     continuation.resume(returning: try work(self))
@@ -250,7 +253,10 @@ final class AidokuSourceRunner {
     }
 
     private func load() throws {
+        AppLog.breadcrumb(.aidoku, "[\(sourceID)] 开始加载图源 \(sourceName)")
         let data = try Data(contentsOf: wasmURL)
+        AppLog.breadcrumb(.aidoku,
+                          "[\(sourceID)] main.wasm 已读入（\(data.count) 字节）")
         guard data.count <= AidokuPackage.maxWasmBytes else {
             throw AidokuError.invalidPackage("main.wasm 超过大小上限")
         }
@@ -277,23 +283,35 @@ final class AidokuSourceRunner {
                 "创建 WASM runtime 失败：\(String(cString: errBuf))")
         }
         wasm = created
+        AppLog.breadcrumb(.aidoku, "[\(sourceID)] WASM runtime 已创建")
 
         // 顺序：先 load 再 link import（这版 Wasm3 的要求，桥接层已实测）
         if aidoku_wasm_load(created, &errBuf, UInt32(errBuf.count)) != 0 {
             throw AidokuError.wasmTrap(
                 "加载图源失败：\(String(cString: errBuf))")
         }
+        AppLog.breadcrumb(.aidoku, "[\(sourceID)] 模块已实例化，开始 link import")
+        var linked = 0
+        var linkFailed: [String] = []
         for importID in AidokuImportID.all {
             // 源没用到的 import 注册会失败，忽略即可；真正缺失的
-            // import 在调用时 trap 并报出名字。
-            _ = aidoku_wasm_link_import(
+            // import 在调用时 trap 并报出名字。失败名单记进日志，
+            // 签名对不上时一眼能看出来。
+            if aidoku_wasm_link_import(
                 created, importID.module, importID.name,
                 importID.signature, importID.rawValue,
-                &errBuf, UInt32(errBuf.count))
+                &errBuf, UInt32(errBuf.count)) == 0 {
+                linked += 1
+            } else {
+                linkFailed.append("\(importID.module).\(importID.name)")
+            }
         }
+        AppLog.breadcrumb(
+            .aidoku,
+            "[\(sourceID)] import link 完成：成功 \(linked)，失败 [\(linkFailed.joined(separator: ", "))]")
         // start() 初始化源实例（register_source 宏生成）
         _ = try callExportRaw("start", args: [])
-        AppLog.info(.aidoku, "[\(sourceID)] 图源已加载（\(sourceName)）")
+        AppLog.breadcrumb(.aidoku, "[\(sourceID)] 图源已加载（\(sourceName)）")
     }
 
     /// 调导出函数并按结果指针协议读回 postcard 数据。
@@ -357,6 +375,9 @@ final class AidokuSourceRunner {
         }
         var errBuf = [CChar](repeating: 0, count: 256)
         var outResult: Int32 = 0
+        if name != "free_result" {
+            AppLog.breadcrumb(.aidoku, "[\(sourceID)] 调用 \(name) 开始")
+        }
         let rc = args.withUnsafeBufferPointer { buffer in
             aidoku_wasm_call(wasm, name, buffer.baseAddress,
                              Int32(args.count), &outResult,
@@ -364,10 +385,74 @@ final class AidokuSourceRunner {
         }
         if rc != 0 {
             let message = String(cString: errBuf)
-            AppLog.error(.aidoku,
-                         "[\(sourceID)] \(name) trap：\(message)")
+            AppLog.breadcrumb(.aidoku,
+                              "[\(sourceID)] \(name) trap：\(message)")
             throw AidokuError.wasmTrap(message)
         }
+        if name != "free_result" {
+            AppLog.breadcrumb(
+                .aidoku, "[\(sourceID)] 调用 \(name) 返回 \(outResult)")
+        }
         return outResult
+    }
+}
+
+// MARK: - WASM 执行线程
+//
+// 不用 GCD 队列：GCD 工作线程栈只有 512KB，Wasm3 解释器 + Rust
+// guest 的原生调用链（编译期递归、serde 解析、host import 回调
+// Swift）都压在这条栈上，真机 arm64 帧比 Linux x86_64 大，
+// 512KB 有溢出风险（3.41 点进图源闪退的嫌疑之一）。专用线程
+// 给 16MB 栈（虚拟内存，按需提交），串行执行 job。
+final class AidokuWasmExecutor {
+    private let condition = NSCondition()
+    private var jobs: [() -> Void] = []
+    private var stopped = false
+    private var thread: Thread?
+
+    init(name: String) {
+        let thread = Thread { [weak self] in
+            self?.runLoop()
+        }
+        thread.name = name
+        thread.stackSize = 16 * 1024 * 1024
+        thread.qualityOfService = .userInitiated
+        self.thread = thread
+        thread.start()
+    }
+
+    func submit(_ job: @escaping () -> Void) {
+        condition.lock()
+        if stopped {
+            condition.unlock()
+            job() // 已停机时就地执行，避免 continuation 永远不 resume
+            return
+        }
+        jobs.append(job)
+        condition.signal()
+        condition.unlock()
+    }
+
+    func shutdown() {
+        condition.lock()
+        stopped = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func runLoop() {
+        while true {
+            condition.lock()
+            while jobs.isEmpty && !stopped {
+                condition.wait()
+            }
+            if stopped && jobs.isEmpty {
+                condition.unlock()
+                return
+            }
+            let job = jobs.removeFirst()
+            condition.unlock()
+            job()
+        }
     }
 }

@@ -146,6 +146,9 @@ final class AidokuHostContext {
 
     let sourceID: String
     let descriptors = DescriptorStore()
+    /// 已触发过的 import（只在 WASM 线程访问）：首次触发记面包屑，
+    /// 崩溃时能看出 guest 走到了哪一步。
+    private var seenImports: Set<Int32> = []
     let session: URLSession
     let defaults: UserDefaults
 
@@ -170,6 +173,10 @@ final class AidokuHostContext {
     func dispatch(importID: Int32, args: [Int32],
                   memory: GuestMemory) -> Int32 {
         guard let id = AidokuImportID(rawValue: importID) else { return -1 }
+        if seenImports.insert(importID).inserted {
+            AppLog.breadcrumb(.aidoku,
+                              "[\(sourceID)] 首次 import \(id.module).\(id.name)")
+        }
         func arg(_ index: Int) -> Int32 {
             index < args.count ? args[index] : 0
         }
@@ -361,6 +368,8 @@ final class AidokuHostContext {
             resultError = error
             semaphore.signal()
         }
+        AppLog.breadcrumb(.aidoku,
+                          "[\(sourceID)] net.send \(AppLog.redactURL(url))")
         task.resume()
         if semaphore.wait(timeout: .now() + 35) == .timedOut {
             task.cancel()
@@ -377,6 +386,8 @@ final class AidokuHostContext {
         // 响应上限 32MB：漫画页 HTML/JSON 远小于这个，挡住异常大响应。
         guard data.count <= 32 * 1024 * 1024 else { return -10 }
         request.data = data
+        AppLog.breadcrumb(.aidoku,
+                          "[\(sourceID)] net.send 返回 \(data.count) 字节")
         if let http = resultResponse as? HTTPURLResponse {
             request.statusCode = http.statusCode
             request.finalURL = http.url?.absoluteString ?? urlString

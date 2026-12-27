@@ -89,16 +89,32 @@ enum AppLog {
         let entry = Entry(date: Date(), level: level, category: category,
                           message: sanitized(scrubURLs(in: message)))
         queue.async {
-            if !didPruneThisLaunch {
-                pruneOldFilesLocked()
-                didPruneThisLaunch = true
-            }
-            buffer.append(entry)
-            if buffer.count > maxBufferEntries {
-                buffer.removeFirst(buffer.count - maxBufferEntries)
-            }
-            appendLineLocked(format(entry))
+            appendLocked(entry)
         }
+    }
+
+    /// 崩溃定位面包屑：同步写文件再返回。普通 log 走 async 队列，
+    /// 进程在几毫秒内崩掉时排队中的行会丢（3.41 图源闪退就因此
+    /// 看不到崩溃点）；关键阶段用这个，崩了也能从日志读到最后一步。
+    /// 只在低频关键路径用，别拿它记高频日志（每次都做文件 IO）。
+    static func breadcrumb(_ category: Category, _ message: String) {
+        let entry = Entry(date: Date(), level: .info, category: category,
+                          message: sanitized(scrubURLs(in: message)))
+        queue.sync {
+            appendLocked(entry)
+        }
+    }
+
+    private static func appendLocked(_ entry: Entry) {
+        if !didPruneThisLaunch {
+            pruneOldFilesLocked()
+            didPruneThisLaunch = true
+        }
+        buffer.append(entry)
+        if buffer.count > maxBufferEntries {
+            buffer.removeFirst(buffer.count - maxBufferEntries)
+        }
+        appendLineLocked(format(entry))
     }
 
     /// 最近 3 天全部条目，最新在前。读文件而非缓冲，重启后仍在。
