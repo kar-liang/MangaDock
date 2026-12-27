@@ -64,7 +64,10 @@ struct AidokuSourceBrowseView: View {
         }
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "搜漫画")
+        // 搜索框常驻显示：默认 drawer 要下拉才出现，真机上根本找不到
+        .searchable(text: $query,
+                    placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "搜漫画")
         .onSubmit(of: .search) {
             let keyword = query.trimmingCharacters(in: .whitespaces)
             submittedQuery = keyword.isEmpty ? nil : keyword
