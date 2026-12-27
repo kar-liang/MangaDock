@@ -31,16 +31,20 @@ enum ZipError: LocalizedError {
 final class ZipArchive {
     private let data: Data
     let entries: [ZipEntry]
+    /// 中央目录里的全部条目名（含被 entries 过滤掉的 junk）。
+    /// 图源包校验要用它查路径穿越——`../evil` 这类名字会被 junk
+    /// 过滤吞掉，只看 entries 查不到。
+    let allEntryNames: [String]
 
     init(fileURL: URL) throws {
         let raw = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
         self.data = raw
-        self.entries = try Self.readEntries(raw)
+        (self.entries, self.allEntryNames) = try Self.readEntries(raw)
     }
 
     init(data: Data) throws {
         self.data = data
-        self.entries = try Self.readEntries(data)
+        (self.entries, self.allEntryNames) = try Self.readEntries(data)
     }
 
     func data(for entry: ZipEntry) throws -> Data {
@@ -73,11 +77,12 @@ final class ZipArchive {
 
     // MARK: - Central directory
 
-    private static func readEntries(_ data: Data) throws -> [ZipEntry] {
+    private static func readEntries(_ data: Data) throws -> ([ZipEntry], [String]) {
         let total = data.count
         guard total > 22 else { throw ZipError.notAZip }
 
         var result: [ZipEntry] = []
+        var allNames: [String] = []
         try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
             var search = total - 22
             let lowerBound = max(0, total - 66_000)
@@ -124,6 +129,7 @@ final class ZipArchive {
                     ?? ""
                 name = name.replacingOccurrences(of: "\\", with: "/")
 
+                allNames.append(name)
                 let isJunk = name.hasSuffix("/")
                     || name.hasPrefix("__MACOSX/")
                     || name.contains("/.")
@@ -140,7 +146,7 @@ final class ZipArchive {
                 cursor += 46 + nameLength + extraLength + commentLength
             }
         }
-        return result
+        return (result, allNames)
     }
 
     private static func u16(_ buffer: UnsafeRawBufferPointer, _ offset: Int) -> UInt16 {

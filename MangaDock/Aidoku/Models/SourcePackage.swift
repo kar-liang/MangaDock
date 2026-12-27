@@ -201,8 +201,10 @@ enum AidokuPackage {
             return try archive.data(for: entry)
         }
 
-        for entry in archive.entries {
-            if entry.name.contains("..") || entry.name.hasPrefix("/") {
+        // 查全部条目名（含 junk 过滤吞掉的）：../evil 这类名字
+        // 不在 entries 里，只查 entries 会漏。
+        for name in archive.allEntryNames {
+            if name.contains("..") || name.hasPrefix("/") {
                 throw AidokuError.invalidPackage("源包包含非法路径")
             }
         }
