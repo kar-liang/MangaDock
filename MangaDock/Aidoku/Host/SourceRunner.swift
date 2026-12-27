@@ -1,0 +1,373 @@
+import Foundation
+
+// MARK: - 图源运行器
+//
+// 一个已安装源对应一个 runner：持有 Wasm3 runtime + 宿主上下文，
+// 所有 WASM 调用在专属串行队列上执行（net.send 会同步阻塞等网络，
+// 串行也天然满足请求限流）。UI 侧只用 async 接口。
+//
+// 结果返回协议（aidoku-rs register_source 宏）：导出函数返回一个
+// guest 内存指针，指向 [len: i32][cap: i32][postcard 数据...]，
+// len 是含 8 字节头的总长；len == -1 时是错误消息，
+// 布局为 [-1][cap][realLen][utf8 消息]。读完必须调 free_result。
+// 返回负数（非指针）是错误码。
+
+final class AidokuSourceRunner {
+    let sourceID: String
+    let sourceName: String
+    private let wasmURL: URL
+    private let baseURLString: String?
+    private let context: AidokuHostContext
+    private let queue: DispatchQueue
+
+    // 以下只在 queue 上访问
+    private var wasm: OpaquePointer?
+    private var wasmBytes: UnsafeMutablePointer<UInt8>?
+    private var wasmByteCount = 0
+    private var loadError: Error?
+
+    private let imageCache = NSCache<NSString, NSData>()
+
+    init(source: InstalledAidokuSource) {
+        self.sourceID = source.id
+        self.sourceName = source.name
+        self.wasmURL = source.wasmURL
+        self.baseURLString = source.baseURLString
+        self.context = AidokuHostContext(sourceID: source.id)
+        self.queue = DispatchQueue(label: "mangadock.aidoku.\(source.id)")
+        imageCache.countLimit = 64
+        imageCache.totalCostLimit = 80 * 1024 * 1024
+    }
+
+    deinit {
+        if let wasm {
+            aidoku_wasm_free(wasm)
+        }
+        wasmBytes?.deallocate()
+    }
+
+    // MARK: - 对外 async 接口
+
+    func search(query: String?, page: Int,
+                filters: [AidokuFilterValue]) async throws
+        -> (entries: [AidokuManga], hasNextPage: Bool) {
+        try await run { runner in
+            // query 是裸字符串缓冲（空串 = 无查询，源内 read_string
+            // 对空串返回 None，走筛选路径——探针验证）
+            let queryRID = runner.context.descriptors.put(
+                .buffer(Data((query ?? "").utf8)))
+            let filtersRID = runner.context.descriptors.put(
+                .buffer(AidokuFilterValue.encodeList(filters)))
+            defer {
+                runner.context.descriptors.remove(queryRID)
+                runner.context.descriptors.remove(filtersRID)
+            }
+            let data = try runner.callExport(
+                "get_search_manga_list",
+                args: [queryRID, Int32(page), filtersRID])
+            var reader = PostcardReader(data)
+            let count = try reader.varint()
+            guard count <= UInt64(reader.remaining) else {
+                throw AidokuError.message("图源返回数据损坏（列表长度异常）")
+            }
+            var entries: [AidokuManga] = []
+            for _ in 0..<count {
+                entries.append(try AidokuManga.postcardDecoded(from: &reader))
+            }
+            let hasNext = try reader.boolean()
+            return (entries, hasNext)
+        }
+    }
+
+    func mangaUpdate(_ manga: AidokuManga, needsDetails: Bool,
+                     needsChapters: Bool) async throws -> AidokuManga {
+        try await run { runner in
+            let rid = runner.context.descriptors.put(
+                .buffer(manga.postcardEncoded()))
+            defer { runner.context.descriptors.remove(rid) }
+            let data = try runner.callExport(
+                "get_manga_update",
+                args: [rid, needsDetails ? 1 : 0, needsChapters ? 1 : 0])
+            var reader = PostcardReader(data)
+            let updated = try AidokuManga.postcardDecoded(from: &reader)
+            return manga.merged(withDetails: updated)
+        }
+    }
+
+    func pageList(manga: AidokuManga,
+                  chapter: AidokuChapter) async throws -> [AidokuPage] {
+        try await run { runner in
+            var mangaNoChapters = manga
+            mangaNoChapters.chapters = nil
+            let mangaRID = runner.context.descriptors.put(
+                .buffer(mangaNoChapters.postcardEncoded()))
+            let chapterRID = runner.context.descriptors.put(
+                .buffer(chapter.postcardEncoded()))
+            defer {
+                runner.context.descriptors.remove(mangaRID)
+                runner.context.descriptors.remove(chapterRID)
+            }
+            let data = try runner.callExport(
+                "get_page_list", args: [mangaRID, chapterRID])
+            var reader = PostcardReader(data)
+            let count = try reader.varint()
+            guard count <= UInt64(reader.remaining) else {
+                throw AidokuError.message("图源返回数据损坏（页数异常）")
+            }
+            var pages: [AidokuPage] = []
+            for _ in 0..<count {
+                pages.append(try AidokuPage.postcardDecoded(from: &reader))
+            }
+            return pages
+        }
+    }
+
+    /// 经源的 get_image_request 改写 URL/headers 后下载。
+    /// 源没实现这个导出时退回直连（带站点 Referer）。
+    func fetchImage(urlString: String,
+                    context pageContext: [String: String]?) async throws -> Data {
+        let cacheKey = (urlString + "|" + (pageContext?.description ?? "")) as NSString
+        if let hit = imageCache.object(forKey: cacheKey) {
+            return hit as Data
+        }
+        let request = try await imageRequest(
+            urlString: urlString, context: pageContext)
+        let data = try await context.fetchData(request)
+        imageCache.setObject(data as NSData, forKey: cacheKey,
+                             cost: data.count)
+        return data
+    }
+
+    /// 封面等不需要源改写的图片。
+    func fetchCover(urlString: String) async throws -> Data {
+        let cacheKey = ("cover|" + urlString) as NSString
+        if let hit = imageCache.object(forKey: cacheKey) {
+            return hit as Data
+        }
+        guard let url = URL(string: urlString) else {
+            throw AidokuError.network("图片地址无效")
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        if let baseURLString {
+            request.setValue(baseURLString, forHTTPHeaderField: "Referer")
+        }
+        let data = try await context.fetchData(request)
+        imageCache.setObject(data as NSData, forKey: cacheKey,
+                             cost: data.count)
+        return data
+    }
+
+    private func imageRequest(urlString: String,
+                              context pageContext: [String: String]?)
+        async throws -> URLRequest {
+        try await run { runner in
+            var writer = PostcardWriter()
+            writer.string(urlString)
+            let urlRID = runner.context.descriptors.put(.buffer(writer.data))
+            defer { runner.context.descriptors.remove(urlRID) }
+
+            var contextRID: Int32 = -1
+            if let pageContext {
+                var mapWriter = PostcardWriter()
+                mapWriter.varint(UInt64(pageContext.count))
+                for (key, value) in pageContext {
+                    mapWriter.string(key)
+                    mapWriter.string(value)
+                }
+                contextRID = runner.context.descriptors.put(
+                    .buffer(mapWriter.data))
+            }
+            defer {
+                if contextRID >= 0 {
+                    runner.context.descriptors.remove(contextRID)
+                }
+            }
+
+            do {
+                let data = try runner.callExport(
+                    "get_image_request", args: [urlRID, contextRID])
+                var reader = PostcardReader(data)
+                let requestRID = Int32(try reader.zigzag())
+                guard let hostRequest =
+                        runner.context.descriptors.request(requestRID),
+                      let rewritten = hostRequest.url,
+                      let url = URL(string: rewritten) else {
+                    throw AidokuError.message("图源返回的图片请求无效")
+                }
+                defer { runner.context.descriptors.remove(requestRID) }
+                var request = URLRequest(url: url)
+                request.httpMethod = hostRequest.method
+                request.httpBody = hostRequest.body
+                request.timeoutInterval = 30
+                for (key, value) in hostRequest.headers {
+                    request.setValue(value, forHTTPHeaderField: key)
+                }
+                return request
+            } catch {
+                // 源没实现 get_image_request（导出不存在）时直连兜底；
+                // 其他错误也兜底一次，图片能出来比严格报错重要。
+                AppLog.warn(.aidoku,
+                            "[\(runner.sourceID)] get_image_request 失败，退回直连：\(error.localizedDescription)")
+                guard let url = URL(string: urlString) else {
+                    throw AidokuError.network("图片地址无效")
+                }
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 30
+                if let base = runner.baseURLString {
+                    request.setValue(base, forHTTPHeaderField: "Referer")
+                }
+                return request
+            }
+        }
+    }
+
+    // MARK: - 队列与 WASM 调用（以下只在 queue 上执行）
+
+    private func run<T>(_ work: @escaping (AidokuSourceRunner) throws -> T)
+        async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    try self.ensureLoaded()
+                    continuation.resume(returning: try work(self))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func ensureLoaded() throws {
+        if wasm != nil { return }
+        if let loadError { throw loadError }
+        do {
+            try load()
+        } catch {
+            loadError = error
+            throw error
+        }
+    }
+
+    private func load() throws {
+        let data = try Data(contentsOf: wasmURL)
+        guard data.count <= AidokuPackage.maxWasmBytes else {
+            throw AidokuError.invalidPackage("main.wasm 超过大小上限")
+        }
+        // Wasm3 不拷贝字节码，指针必须在 runtime 存活期间一直有效，
+        // 所以单独分配一块内存持有，deinit 时才释放。
+        let bytes = UnsafeMutablePointer<UInt8>.allocate(
+            capacity: max(data.count, 1))
+        data.withUnsafeBytes { buffer in
+            if let source = buffer.baseAddress {
+                UnsafeMutableRawPointer(bytes).copyMemory(
+                    from: source, byteCount: data.count)
+            }
+        }
+        wasmBytes = bytes
+        wasmByteCount = data.count
+
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let hostPointer = Unmanaged.passUnretained(context).toOpaque()
+        guard let created = aidoku_wasm_create(
+            bytes, UInt32(data.count), 1024 * 1024,
+            hostPointer, aidokuHostDispatch, &errBuf, UInt32(errBuf.count))
+        else {
+            throw AidokuError.wasmTrap(
+                "创建 WASM runtime 失败：\(String(cString: errBuf))")
+        }
+        wasm = created
+
+        // 顺序：先 load 再 link import（这版 Wasm3 的要求，桥接层已实测）
+        if aidoku_wasm_load(created, &errBuf, UInt32(errBuf.count)) != 0 {
+            throw AidokuError.wasmTrap(
+                "加载图源失败：\(String(cString: errBuf))")
+        }
+        for importID in AidokuImportID.all {
+            // 源没用到的 import 注册会失败，忽略即可；真正缺失的
+            // import 在调用时 trap 并报出名字。
+            _ = aidoku_wasm_link_import(
+                created, importID.module, importID.name,
+                importID.signature, importID.rawValue,
+                &errBuf, UInt32(errBuf.count))
+        }
+        // start() 初始化源实例（register_source 宏生成）
+        _ = try callExportRaw("start", args: [])
+        AppLog.info(.aidoku, "[\(sourceID)] 图源已加载（\(sourceName)）")
+    }
+
+    /// 调导出函数并按结果指针协议读回 postcard 数据。
+    private func callExport(_ name: String, args: [Int32]) throws -> Data {
+        let ptr = try callExportRaw(name, args: args)
+        guard ptr > 0 else {
+            throw AidokuError.sourceError(
+                "图源 \(name) 返回错误码 \(ptr)")
+        }
+        guard let wasm else {
+            throw AidokuError.wasmTrap("runtime 未初始化")
+        }
+        var memSize: UInt32 = 0
+        guard let memory = aidoku_wasm_memory(wasm, &memSize) else {
+            throw AidokuError.wasmTrap("guest 内存不可用")
+        }
+        let guest = GuestMemory(base: UnsafeMutableRawPointer(memory),
+                                size: Int(memSize))
+        defer {
+            // 读完（或出错）都要让 guest 释放结果缓冲
+            _ = try? callExportRaw("free_result", args: [ptr])
+        }
+        guard let header = guest.read(ptr: ptr, length: 8) else {
+            throw AidokuError.wasmTrap("结果指针越界")
+        }
+        let length = Self.readInt32LE(header, offset: 0)
+        if length == -1 {
+            guard let realHeader = guest.read(ptr: ptr + 8, length: 4)
+            else {
+                throw AidokuError.wasmTrap("错误结果指针越界")
+            }
+            let realLength = Self.readInt32LE(realHeader, offset: 0)
+            let messageLength = max(Int(realLength) - 12, 0)
+            let messageData = guest.read(
+                ptr: ptr + 12, length: Int32(messageLength)) ?? Data()
+            let message = String(decoding: messageData, as: UTF8.self)
+            throw AidokuError.sourceError(
+                message.isEmpty ? "图源返回未知错误" : message)
+        }
+        guard length > 8, length <= Int32(memSize) else {
+            throw AidokuError.wasmTrap("结果长度异常（\(length)）")
+        }
+        guard let data = guest.read(ptr: ptr + 8, length: length - 8) else {
+            throw AidokuError.wasmTrap("结果数据越界")
+        }
+        return data
+    }
+
+    private static func readInt32LE(_ data: Data, offset: Int) -> Int32 {
+        let value = UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+        return Int32(bitPattern: value)
+    }
+
+    @discardableResult
+    private func callExportRaw(_ name: String, args: [Int32]) throws -> Int32 {
+        guard let wasm else {
+            throw AidokuError.wasmTrap("runtime 未初始化")
+        }
+        var errBuf = [CChar](repeating: 0, count: 256)
+        var outResult: Int32 = 0
+        let rc = args.withUnsafeBufferPointer { buffer in
+            aidoku_wasm_call(wasm, name, buffer.baseAddress,
+                             Int32(args.count), &outResult,
+                             &errBuf, UInt32(errBuf.count))
+        }
+        if rc != 0 {
+            let message = String(cString: errBuf)
+            AppLog.error(.aidoku,
+                         "[\(sourceID)] \(name) trap：\(message)")
+            throw AidokuError.wasmTrap(message)
+        }
+        return outResult
+    }
+}

@@ -7,6 +7,10 @@ packages:
   KSPlayer:
     url: https://github.com/kingslay/KSPlayer
     exactVersion: 2.3.4
+  # Aidoku 图源宿主的 HTML 解析（MIT）。钉 2.9.6，API 已按此版本核对。
+  SwiftSoup:
+    url: https://github.com/scinfu/SwiftSoup
+    exactVersion: 2.9.6
 
 options:
   bundleIdPrefix: com.karliang
@@ -33,6 +37,8 @@ targets:
       - path: MangaDock
         excludes:
           - "Resources/SuperResolution.mlpackage/**"
+          # Wasm3 的 LICENSE 只留仓库里，不进 App 包
+          - "Aidoku/Host/wasm3/LICENSE"
           # 不进普通资源递归：.icon 是一个「文档」，由 actool 整体编译
           - "AppIcon.icon/**"
       - path: MangaDock/Resources/SuperResolution.mlpackage
@@ -48,14 +54,18 @@ targets:
         PRODUCT_NAME: MangaDock
         PRODUCT_BUNDLE_IDENTIFIER: com.karliang.mangadock
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "3.40"
-        CURRENT_PROJECT_VERSION: "176"
+        MARKETING_VERSION: "3.41"
+        CURRENT_PROJECT_VERSION: "177"
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: Support/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: ""
+        # Aidoku WASM 桥接（C）：Swift 只见 AidokuWasmBridge.h，
+        # Wasm3 源码在 MangaDock/Aidoku/Host/wasm3/（vendor，MIT）。
+        SWIFT_OBJC_BRIDGING_HEADER: MangaDock/Aidoku/Host/Aidoku-Bridging-Header.h
     dependencies:
       - package: KSPlayer
+      - package: SwiftSoup
     info:
       path: Support/Info.plist
       properties:

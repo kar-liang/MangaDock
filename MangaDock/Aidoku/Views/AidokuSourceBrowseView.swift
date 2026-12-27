@@ -1,0 +1,395 @@
+import SwiftUI
+import UIKit
+
+/// 源内浏览：分类网格 + 关键词搜索 + select 筛选器，滚到底自动翻页。
+///
+/// 分类和搜索走的是同一个 runner.search：query 为 nil 是分类浏览，
+/// 非 nil 是关键词搜索；筛选器两种模式都带上（源自己决定用不用）。
+struct AidokuSourceBrowseView: View {
+    let source: InstalledAidokuSource
+
+    /// runner 解析一次后缓存：每次 body 渲染都调 store.runner(for:)
+    /// 可能反复新建 WASM 实例，封面加载也共用这一个。
+    @State private var runner: AidokuSourceRunner?
+    @State private var entries: [AidokuManga] = []
+    @State private var page = 1
+    @State private var hasNextPage = false
+    @State private var isLoading = false
+    @State private var isLoadingMore = false
+    /// 首屏/刷新失败（整页错误态）和翻页失败（列表底部重试）分开，
+    /// 翻页失败不该把已经加载的漫画全清掉。
+    @State private var errorMessage: String?
+    @State private var loadMoreError: String?
+    @State private var query = ""
+    /// 已提交的搜索词；nil = 分类浏览。输入中不实时搜 ——
+    /// 每敲一个字就跑一次 WASM + 网络太浪费，提交后才搜。
+    @State private var submittedQuery: String?
+    /// select 筛选器当前选中项：filterID → options 下标，缺省 0（默认项）。
+    @State private var selectedFilterIndex: [String: Int] = [:]
+    /// 加载代次：快速切换筛选/搜索时旧请求回来要丢弃，
+    /// 不然慢的那次会把新结果覆盖掉。
+    @State private var loadToken = 0
+
+    /// 只做 select 类型筛选器（MVP 范围）；没有 options 的跳过。
+    private var selectFilters: [AidokuStaticFilter] {
+        source.filters.filter { filter in
+            filter.type == "select" && !(filter.options?.isEmpty ?? true)
+        }
+    }
+
+    /// 选中非默认项才传 FilterValue —— 默认项就是源的默认行为，
+    /// 传过去反而可能让源走另一条分支。value 取 ids 对应项，
+    /// ids 缺失/对不齐时退回用 options 原文（Aidoku 的惯例）。
+    private var filterValues: [AidokuFilterValue] {
+        selectFilters.compactMap { filter in
+            let index = selectedFilterIndex[filter.filterID] ?? 0
+            guard index > 0, let options = filter.options,
+                  index < options.count else { return nil }
+            let value: String
+            if let ids = filter.ids, index < ids.count {
+                value = ids[index]
+            } else {
+                value = options[index]
+            }
+            return .select(id: filter.filterID, value: value)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !selectFilters.isEmpty {
+                filterBar
+            }
+            content
+        }
+        .navigationTitle(source.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, prompt: "搜漫画")
+        .onSubmit(of: .search) {
+            let keyword = query.trimmingCharacters(in: .whitespaces)
+            submittedQuery = keyword.isEmpty ? nil : keyword
+            Task { await reload() }
+        }
+        .onChange(of: query) { _, newValue in
+            // 清空搜索框 = 回到分类浏览，不用再点一次提交
+            if newValue.trimmingCharacters(in: .whitespaces).isEmpty,
+               submittedQuery != nil {
+                submittedQuery = nil
+                Task { await reload() }
+            }
+        }
+        .task {
+            // 只在首次出现时加载；从详情页返回不要把列表和滚动位置刷掉
+            if entries.isEmpty && !isLoading && errorMessage == nil {
+                await reload()
+            }
+        }
+    }
+
+    // MARK: - 筛选器
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                // 用 filterID 做身份：filter.id 本身可空，
+                // 多个空 id 的筛选器会撞 ForEach 的 id
+                ForEach(selectFilters, id: \.filterID) { filter in
+                    filterMenu(filter)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func filterMenu(_ filter: AidokuStaticFilter) -> some View {
+        let options = filter.options ?? []
+        let selected = selectedFilterIndex[filter.filterID] ?? 0
+        let currentTitle = selected < options.count ? options[selected] : filter.title
+        return Menu {
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                Button {
+                    guard selectedFilterIndex[filter.filterID] != index else { return }
+                    selectedFilterIndex[filter.filterID] = index
+                    Task { await reload() }
+                } label: {
+                    if index == selected {
+                        Label(option, systemImage: "checkmark")
+                    } else {
+                        Text(option)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("\(filter.title)：\(currentTitle)")
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(Color.secondary.opacity(0.12), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 内容
+
+    @ViewBuilder
+    private var content: some View {
+        if isLoading && entries.isEmpty {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text(submittedQuery == nil ? "正在加载分类…" : "正在搜索…")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let errorMessage, entries.isEmpty {
+            ErrorStateView(message: errorMessage) {
+                Task { await reload() }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if entries.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "tray")
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundColor(.secondary)
+                Text(submittedQuery == nil
+                     ? "这个分类下没有漫画。"
+                     : "没有搜到「\(submittedQuery ?? "")」。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 32)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            grid
+        }
+    }
+
+    private var grid: some View {
+        ScrollView {
+            LazyVGrid(columns: LibraryGrid.columns, spacing: 16) {
+                ForEach(Array(entries.enumerated()), id: \.element.id) { index, manga in
+                    NavigationLink {
+                        AidokuMangaView(source: source, initialManga: manga)
+                            .hidesRootBar()
+                    } label: {
+                        mangaCell(manga)
+                    }
+                    .buttonStyle(.plain)
+                    .onAppear {
+                        // 最后一项出现 = 滚到底，顺手拉下一页；
+                        // hasNextPage 和加载中标记防重复触发
+                        if index == entries.count - 1 {
+                            loadNextPageIfNeeded()
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            footer
+        }
+        .refreshable {
+            await reload()
+        }
+    }
+
+    @ViewBuilder
+    private var footer: some View {
+        if isLoadingMore {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("正在加载下一页…")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.bottom, 12)
+        } else if let loadMoreError {
+            VStack(spacing: 8) {
+                Text(loadMoreError)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("重试加载下一页") {
+                    loadNextPageIfNeeded(force: true)
+                }
+                .buttonStyle(.bordered)
+                .frame(minHeight: 44)
+            }
+            .padding(.horizontal, 32)
+            .padding(.bottom, 12)
+        } else if !hasNextPage && !entries.isEmpty {
+            Text("已经到底了")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.bottom, 12)
+        }
+    }
+
+    private func mangaCell(_ manga: AidokuManga) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AsyncCoverView(runner: runner, cover: manga.cover)
+            Text(manga.title)
+                .font(.caption)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .foregroundColor(.primary)
+                // 固定两行高，同一行格子的封面才对齐
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .topLeading)
+        }
+        // 整格可点：标题右侧空白不补命中形状会点不动
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - 加载
+
+    @MainActor
+    private func reload() async {
+        await fetchPage(1, replacing: true)
+    }
+
+    private func loadNextPageIfNeeded(force: Bool = false) {
+        guard hasNextPage, !isLoading, !isLoadingMore else { return }
+        // 翻页失败后 onAppear 还会反复触发，默认不自动重试，
+        // 等用户点底部的重试按钮（force）再拉
+        guard force || loadMoreError == nil else { return }
+        let nextPage = page + 1
+        Task { await fetchPage(nextPage, replacing: false) }
+    }
+
+    @MainActor
+    private func fetchPage(_ targetPage: Int, replacing: Bool) async {
+        guard let runner = resolveRunner() else { return }
+        loadToken += 1
+        let token = loadToken
+        if replacing {
+            isLoading = true
+        } else {
+            isLoadingMore = true
+        }
+        loadMoreError = nil
+        do {
+            let result = try await runner.search(query: submittedQuery,
+                                                 page: targetPage,
+                                                 filters: filterValues)
+            // 期间又发起了新加载（切筛选/搜索），这次结果作废
+            guard token == loadToken else { return }
+            if replacing {
+                entries = result.entries
+            } else {
+                // 源翻页偶尔会重复给上一页的条目，按 key 去重，
+                // 不然 ForEach 的 id 重复会渲染错乱
+                let known = Set(entries.map(\.id))
+                entries += result.entries.filter { !known.contains($0.id) }
+            }
+            page = targetPage
+            hasNextPage = result.hasNextPage
+            errorMessage = nil
+        } catch {
+            guard token == loadToken else { return }
+            if replacing {
+                entries = []
+                hasNextPage = false
+                errorMessage = error.localizedDescription
+            } else {
+                loadMoreError = error.localizedDescription
+            }
+        }
+        if token == loadToken {
+            isLoading = false
+            isLoadingMore = false
+        }
+    }
+
+    /// 解析 runner（失败把错误放进整页错误态，可重试）。
+    /// store 是 @MainActor，调用方都在主线程上下文里。
+    @MainActor
+    private func resolveRunner() -> AidokuSourceRunner? {
+        if let runner { return runner }
+        do {
+            let resolved = try AidokuSourceStore.shared.runner(for: source.id)
+            runner = resolved
+            return resolved
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+}
+
+// MARK: - 封面图
+
+/// 经源的 fetchCover 加载封面（带 Referer、走 runner 的内存缓存）。
+///
+/// 调用方必须给宽度（网格列宽或固定 frame），高度按 2:3 封面比例推导，
+/// 和书架 CoverBox 一致。runner 为 nil（源已卸载等）时只显示占位图。
+struct AsyncCoverView: View {
+    let runner: AidokuSourceRunner?
+    let cover: String?
+
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    placeholder
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            // cover 变了（cell 复用）就重载；旧任务会被系统取消，
+            // load 里再查一次 isCancelled 防迟到的旧图盖掉新图
+            .task(id: cover ?? "") {
+                await load()
+            }
+    }
+
+    private var placeholder: some View {
+        ZStack {
+            LinearGradient(colors: [Color(white: 0.24), Color(white: 0.13)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Image(systemName: failed ? "photo.badge.exclamationmark" : "photo")
+                .font(.system(size: 22, weight: .light))
+                .foregroundColor(.white.opacity(0.55))
+        }
+    }
+
+    private func load() async {
+        image = nil
+        failed = false
+        guard let runner, let cover, !cover.isEmpty else { return }
+        do {
+            let data = try await runner.fetchCover(urlString: cover)
+            guard !Task.isCancelled else { return }
+            if let decoded = UIImage(data: data) {
+                image = decoded
+            } else {
+                failed = true
+            }
+        } catch {
+            if !Task.isCancelled {
+                failed = true
+            }
+        }
+    }
+}

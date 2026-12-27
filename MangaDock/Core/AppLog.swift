@@ -28,6 +28,7 @@ enum AppLog {
         case reader
         case download
         case translate
+        case aidoku
         case other
 
         /// 旧 diag() 的字符串分类映射到新分类，未知归 other。
@@ -41,6 +42,7 @@ enum AppLog {
                  "timing", "decode", "series", "adopt": return .reader
             case "download": return .download
             case "translate": return .translate
+            case "aidoku": return .aidoku
             default: return .other
             }
         }
