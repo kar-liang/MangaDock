@@ -524,7 +524,8 @@ struct AidokuReaderView: View {
     private var pageScrollView: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 0)  // 条漫切片无缝拼接，不要留缝隙 {
+                // 条漫切片无缝拼接，不要留缝隙
+                LazyVStack(spacing: 0) {
                     ForEach(Array(pages.enumerated()), id: \.offset) { index, page in
                         pageView(page)
                             .id(index)

@@ -151,11 +151,21 @@ final class AidokuSourceStore: ObservableObject {
             shelf.removeAll(where: {
                 $0.sourceID == sourceID && $0.mangaKey == manga.key
             })
+            AppLog.breadcrumb(.aidoku, "移出书架 \(manga.title)（\(sourceID)）")
         } else {
             shelf.insert(AidokuShelfEntry(
                 sourceID: sourceID, mangaKey: manga.key,
                 title: manga.title, cover: manga.cover), at: 0)
+            AppLog.breadcrumb(.aidoku, "加入书架 \(manga.title)（\(sourceID)）")
         }
+        saveShelf()
+    }
+
+    /// 主书架长按移除用：只删条目（连同进度），不动图源本身。
+    func removeShelfEntry(sourceID: String, mangaKey: String) {
+        shelf.removeAll(where: {
+            $0.sourceID == sourceID && $0.mangaKey == mangaKey
+        })
         saveShelf()
     }
 
