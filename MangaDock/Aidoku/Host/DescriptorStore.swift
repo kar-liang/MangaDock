@@ -28,6 +28,7 @@ final class AidokuHostRequest {
     var data: Data?
     var statusCode: Int?
     var finalURL: String?
+    var responseHeaders: [String: String] = [:]
 
     init(method: String) {
         self.method = method

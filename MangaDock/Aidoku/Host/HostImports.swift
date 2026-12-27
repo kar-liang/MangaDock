@@ -31,14 +31,21 @@ enum AidokuImportID: Int32 {
     case htmlParent
     case htmlAttr
     case htmlText
+    case netGetStatusCode
+    case netSetBody
+    case netGetURL
+    case netGetHeader
+    case envSleep
 
     var module: String {
         switch self {
-        case .envPrint, .envAbort: return "env"
+        case .envPrint, .envAbort, .envSleep: return "env"
         case .stdBufferLen, .stdReadBuffer, .stdDestroy: return "std"
         case .defaultsGet: return "defaults"
         case .netInit, .netSetURL, .netSetHeader, .netSend,
-             .netDataLen, .netReadData, .netHTML: return "net"
+             .netDataLen, .netReadData, .netHTML,
+             .netGetStatusCode, .netSetBody, .netGetURL,
+             .netGetHeader: return "net"
         case .htmlSelect, .htmlSelectFirst, .htmlSize, .htmlGet,
              .htmlParent, .htmlAttr, .htmlText: return "html"
         }
@@ -66,6 +73,11 @@ enum AidokuImportID: Int32 {
         case .htmlParent: return "parent"
         case .htmlAttr: return "attr"
         case .htmlText: return "text"
+        case .netGetStatusCode: return "get_status_code"
+        case .netSetBody: return "set_body"
+        case .netGetURL: return "get_url"
+        case .netGetHeader: return "get_header"
+        case .envSleep: return "sleep"
         }
     }
 
@@ -92,6 +104,11 @@ enum AidokuImportID: Int32 {
         case .htmlParent: return "i(i)"
         case .htmlAttr: return "i(iii)"
         case .htmlText: return "i(i)"
+        case .netGetStatusCode: return "i(i)"
+        case .netSetBody: return "i(iii)"
+        case .netGetURL: return "i(i)"
+        case .netGetHeader: return "i(iii)"
+        case .envSleep: return "v(i)"
         }
     }
 
@@ -250,6 +267,33 @@ final class AidokuHostContext {
                 AppLog.warn(.aidoku, "[\(sourceID)] HTML 解析失败")
                 return -5
             }
+        case .netGetStatusCode:
+            guard let request = descriptors.request(arg(0)) else { return -1 }
+            return Int32(request.statusCode ?? -7)
+        case .netSetBody:
+            guard let request = descriptors.request(arg(0)) else { return -1 }
+            guard let body = memory.read(ptr: arg(1), length: arg(2))
+            else { return -2 }
+            request.body = body
+            return 0
+        case .netGetURL:
+            guard let request = descriptors.request(arg(0)),
+                  let url = request.finalURL ?? request.url else { return -1 }
+            return descriptors.put(.buffer(Data(url.utf8)))
+        case .netGetHeader:
+            guard let request = descriptors.request(arg(0)) else { return -1 }
+            guard let key = memory.readString(ptr: arg(1), length: arg(2))
+            else { return -2 }
+            let value = request.responseHeaders.first {
+                $0.key.caseInsensitiveCompare(key) == .orderedSame
+            }?.value
+            guard let value else { return -5 }
+            return descriptors.put(.buffer(Data(value.utf8)))
+        case .envSleep:
+            // 同步睡眠（秒），封顶 10 秒防源把线程挂死
+            let seconds = min(max(arg(0), 0), 10)
+            if seconds > 0 { Thread.sleep(forTimeInterval: TimeInterval(seconds)) }
+            return 0
         case .htmlSelect:
             return htmlSelect(rid: arg(0), ptr: arg(1), length: arg(2),
                               memory: memory, firstOnly: false)
@@ -357,6 +401,13 @@ final class AidokuHostContext {
         for (key, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: key)
         }
+        // 源没设 Accept 时给浏览器式默认值：URLSession 默认 */*
+        // 在部分站点（Cloudflare 后面）更容易吃到拦截页。
+        if urlRequest.value(forHTTPHeaderField: "Accept") == nil {
+            urlRequest.setValue(
+                "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+                forHTTPHeaderField: "Accept")
+        }
 
         let semaphore = DispatchSemaphore(value: 0)
         var resultData: Data?
@@ -386,14 +437,35 @@ final class AidokuHostContext {
         // 响应上限 32MB：漫画页 HTML/JSON 远小于这个，挡住异常大响应。
         guard data.count <= 32 * 1024 * 1024 else { return -10 }
         request.data = data
-        AppLog.breadcrumb(.aidoku,
-                          "[\(sourceID)] net.send 返回 \(data.count) 字节")
         if let http = resultResponse as? HTTPURLResponse {
             request.statusCode = http.statusCode
             request.finalURL = http.url?.absoluteString ?? urlString
+            request.responseHeaders = http.allHeaderFields.reduce(
+                into: [String: String]()) { result, pair in
+                if let key = pair.key as? String,
+                   let value = pair.value as? String {
+                    result[key] = value
+                }
+            }
         } else {
             request.finalURL = urlString
         }
+        // 诊断：状态码 + 跳转后最终地址 + 小响应预览。
+        // 包子阅读页曾拿到 24 字节拦截响应，只看字节数定位不了。
+        var detail = "[\(sourceID)] net.send 返回 \(data.count) 字节"
+            + " 状态 \(request.statusCode ?? -1)"
+        if let final = request.finalURL, final != urlString,
+           let finalURL = URL(string: final) {
+            detail += " 跳转到 \(AppLog.redactURL(finalURL))"
+        }
+        if data.count <= 512,
+           let preview = String(data: data, encoding: .utf8) {
+            let cleaned = preview
+                .replacingOccurrences(of: "\n", with: " ")
+                .prefix(160)
+            detail += " 内容预览：\(cleaned)"
+        }
+        AppLog.breadcrumb(.aidoku, detail)
         return 0
     }
 
