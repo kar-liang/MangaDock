@@ -37,6 +37,12 @@ workflows:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
+      # Codemagic's Xcode 26.3 image lacks the Metal Toolchain
+      # component; KSPlayer's Shaders.metal fails the test build
+      # without it (Index 2, 2026-12-27).
+      - name: Install Metal Toolchain
+        script: xcodebuild -downloadComponent MetalToolchain || true
+
       - name: Install XcodeGen
         script: brew install xcodegen
 
