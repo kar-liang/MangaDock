@@ -54,7 +54,8 @@ enum AidokuBasicLoginCodec {
     /// 其他 trap/错误不冒充未实现，原样透传给用户排查。
     static func isUnimplemented(errorDescription: String) -> Bool {
         let lowered = errorDescription.lowercased()
-        return lowered.contains("handle_basic_login")
+        return (lowered.contains("handle_basic_login")
+                && lowered.contains("not found"))
             || lowered.contains("错误码 -2")
     }
 }
