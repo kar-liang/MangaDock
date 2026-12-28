@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.51 (build 187)
+
+- MIWU 二期 P3（爱芮）：图源 basic 登录（设置页登录表单、密码进 Keychain、失效重登、登出清键）。
+
 ## 3.50 (build 186)
 
 - MIWU 二期 P2（爱芮）：net/html import 补齐（set_timeout/send_all、html.parse 等、send_partial_result 实做）、parse_date、js 错误桩。

@@ -199,6 +199,43 @@ final class AidokuSourceRunner {
         }
     }
 
+    /// basic 登录（P3）：调源导出 handle_basic_login，
+    /// 三个参数都是 postcard String 描述符，返回 Result<bool>。
+    /// 源没实现这个导出时明确报错（不崩、不假装成功）；
+    /// 源带消息的失败由 callExport 转成 sourceError 透传。
+    /// 持久化不在这里做，成功落盘走 AidokuBasicLoginFlow。
+    func handleBasicLogin(key: String, username: String,
+                          password: String) async throws -> Bool {
+        do {
+            return try await run { runner in
+                let keyRID = runner.context.descriptors.put(
+                    .buffer(AidokuBasicLoginCodec.encodeParameter(key)))
+                let usernameRID = runner.context.descriptors.put(
+                    .buffer(AidokuBasicLoginCodec
+                        .encodeParameter(username)))
+                let passwordRID = runner.context.descriptors.put(
+                    .buffer(AidokuBasicLoginCodec
+                        .encodeParameter(password)))
+                defer {
+                    runner.context.descriptors.remove(keyRID)
+                    runner.context.descriptors.remove(usernameRID)
+                    runner.context.descriptors.remove(passwordRID)
+                }
+                let data = try runner.callExport(
+                    "handle_basic_login",
+                    args: [keyRID, usernameRID, passwordRID])
+                return try AidokuBasicLoginCodec.decodeResult(data)
+            }
+        } catch {
+            if AidokuBasicLoginCodec.isUnimplemented(
+                errorDescription: error.localizedDescription) {
+                throw AidokuError.unsupportedSource(
+                    "这个图源未实现账号密码登录（handle_basic_login）")
+            }
+            throw error
+        }
+    }
+
     /// 经源的 get_image_request 改写 URL/headers 后下载。
     /// 源没实现这个导出时退回直连（带站点 Referer）。
     func fetchImage(urlString: String,

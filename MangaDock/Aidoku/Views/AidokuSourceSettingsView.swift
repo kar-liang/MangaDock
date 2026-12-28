@@ -2,7 +2,8 @@ import SwiftUI
 
 /// 图源静态设置页（二期 P1）：渲染 settings.json 声明的设置项，
 /// 改动直接写回该源的 defaults，源下次 get 就能读到。
-/// login 项 P1 只展示占位（登录流 P3 接），button 同理。
+/// login 的 basic 流 P3 已接（AidokuBasicLoginRow）；
+/// web 登录（P5）与 button 仍只占位展示。
 struct AidokuSourceSettingsView: View {
     let source: InstalledAidokuSource
     /// 子页面（page 型）传入自己的 items；nil = 顶层 settings.json。
@@ -131,14 +132,22 @@ struct AidokuSourceSettingsView: View {
             }
             .frame(minHeight: 44)
         case "login":
-            HStack {
-                titleLabel(item)
-                Spacer()
-                Text("登录功能待接入")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
+            if item.isBasicLogin, let key = item.key {
+                AidokuBasicLoginRow(source: source, item: item,
+                                    loginKey: key, defaults: defaults) {
+                    revision += 1
+                }
+            } else {
+                // web/oauth 登录还没接（P5），不假装能登
+                HStack {
+                    titleLabel(item)
+                    Spacer()
+                    Text("登录功能待接入")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                .frame(minHeight: 44)
             }
-            .frame(minHeight: 44)
         case "link":
             if let urlString = item.url, let url = URL(string: urlString) {
                 Link(destination: url) {
@@ -412,5 +421,161 @@ private struct AidokuMultiSelectSettingRow: View {
                 revision += 1
                 onChange()
             })
+    }
+}
+
+/// basic 登录行（P3）：账号/密码表单、登录中状态、源错误消息
+/// 透传、已登录态与登出/重新登录。登录态持久化走
+/// AidokuLoginState（密码进 Keychain），重启后直接恢复已登录态。
+/// 失效没有源信号可检测，靠这里的「重新登录」手动闭环：
+/// 成功才替换旧凭据，失败保留旧状态。
+private struct AidokuBasicLoginRow: View {
+    let source: InstalledAidokuSource
+    let item: AidokuSettingItem
+    let loginKey: String
+    let defaults: AidokuHostDefaults
+    /// 登录态变化后通知父页重渲染（requires 显隐跟着刷新）。
+    var onChange: () -> Void
+
+    @State private var username = ""
+    @State private var password = ""
+    @State private var isLoggingIn = false
+    @State private var errorMessage: String?
+    /// 已登录时点「重新登录」展开表单；未登录时表单常驻。
+    @State private var showsReloginForm = false
+    @State private var loaded = false
+
+    private var state: AidokuLoginState {
+        AidokuLoginState(defaults: defaults, key: loginKey)
+    }
+
+    private var canSubmit: Bool {
+        !isLoggingIn
+            && !username.trimmingCharacters(in: .whitespaces).isEmpty
+            && !password.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.title ?? "账号登录")
+            if let subtitle = item.subtitle {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            if state.isLoggedIn && !showsReloginForm {
+                loggedInContent
+            } else {
+                loginForm
+            }
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.footnote)
+                    .foregroundColor(.red)
+            }
+        }
+        .padding(.vertical, 4)
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            // 重启/重进设置页：账号预填已存值，密码不回填
+            username = state.username ?? ""
+        }
+    }
+
+    private var loggedInContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(.green)
+                Text(state.username.map { "已登录（\($0)）" } ?? "已登录")
+                    .foregroundColor(.secondary)
+            }
+            .frame(minHeight: 44)
+            HStack(spacing: 16) {
+                Button("重新登录") {
+                    errorMessage = nil
+                    password = ""
+                    showsReloginForm = true
+                }
+                Button("登出", role: .destructive) {
+                    state.logout()
+                    username = ""
+                    password = ""
+                    errorMessage = nil
+                    onChange()
+                }
+            }
+            .frame(minHeight: 44)
+        }
+    }
+
+    private var loginForm: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("账号", text: $username)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .textContentType(.username)
+                .disabled(isLoggingIn)
+                .frame(minHeight: 44)
+            SecureField("密码", text: $password)
+                .textContentType(.password)
+                .disabled(isLoggingIn)
+                .frame(minHeight: 44)
+            HStack(spacing: 16) {
+                Button {
+                    Task { await login() }
+                } label: {
+                    if isLoggingIn {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("登录中…")
+                        }
+                    } else {
+                        Text(showsReloginForm ? "重新登录" : "登录")
+                    }
+                }
+                .disabled(!canSubmit)
+                if showsReloginForm {
+                    Button("取消") {
+                        errorMessage = nil
+                        password = ""
+                        showsReloginForm = false
+                    }
+                    .disabled(isLoggingIn)
+                }
+            }
+            .frame(minHeight: 44)
+        }
+    }
+
+    @MainActor
+    private func login() async {
+        guard canSubmit else { return }
+        isLoggingIn = true
+        errorMessage = nil
+        defer { isLoggingIn = false }
+        do {
+            let runner = try AidokuSourceStore.shared
+                .runner(for: source.id)
+            let succeeded = try await AidokuBasicLoginFlow.attempt(
+                state: state, username: username, password: password
+            ) { key, user, pass in
+                try await runner.handleBasicLogin(
+                    key: key, username: user, password: pass)
+            }
+            if succeeded {
+                password = ""
+                showsReloginForm = false
+                onChange()
+            } else {
+                // 源返回 false：没有更具体的消息，不编造原因
+                errorMessage = "登录失败：图源返回未通过，"
+                    + "请检查账号和密码"
+            }
+        } catch {
+            // 源带消息的失败、未实现、网络错误都在这里透传
+            errorMessage = error.localizedDescription
+        }
     }
 }
