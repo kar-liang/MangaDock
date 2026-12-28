@@ -1,9 +1,10 @@
 // AidokuWasmBridge.c
 //
 // Wasm3 的薄封装。所有 import 共用一个 raw function 跳板：
-// userdata 里带 import 编号和参数个数，跳板把 _sp 栈槽里的
-// i32 参数摘出来，回调 Swift 的 dispatch，再把返回值写回
-// _sp[0]。这样 Swift 侧只需要一个 @convention(c) 全局函数。
+// userdata 里带 import 编号和参数个数，跳板把 _sp 栈槽原样
+// （uint64，i32 在低 32 位、f64 是位模式）交给 Swift 的
+// dispatch，再把结果槽位写回 _sp[0]。这样 Swift 侧只需要
+// 一个 @convention(c) 全局函数，f64 import 也能走通。
 //
 // _sp 约定（wasm3.h 注释）：返回值槽在最前面，参数跟在后面，
 // 每个槽是一个 uint64_t。无返回值时参数从 _sp[0] 开始。
@@ -49,24 +50,21 @@ static const void *aidoku_raw_call(IM3Runtime runtime,
     AidokuImportSlot *slot = (AidokuImportSlot *)ctx->userdata;
     AidokuWasm *wasm = slot->owner;
 
-    int32_t args[8];
     int32_t argc = slot->argc;
     if (argc > 8) argc = 8;
     uint64_t *argSlots = sp + (slot->hasReturn ? 1 : 0);
-    for (int32_t i = 0; i < argc; i++) {
-        args[i] = (int32_t)(uint32_t)argSlots[i];
-    }
 
     uint32_t memSize = (uint32_t)m3_GetMemorySizeAt(mem);
-    int32_t result = wasm->dispatch(wasm->host, slot->importId,
-                                    args, argc, mem, memSize);
-    // INT32_MIN 是约定的 trap 信号（env.abort 用）：正常错误码都是
-    // 小负数，不会撞上。
-    if (result == INT32_MIN) {
+    uint64_t resultBits = 0;
+    int32_t status = wasm->dispatch(wasm->host, slot->importId,
+                                    argSlots, argc, mem, memSize,
+                                    &resultBits);
+    // INT32_MIN 是约定的 trap 信号（env.abort 用）。
+    if (status == INT32_MIN) {
         return "host abort";
     }
     if (slot->hasReturn) {
-        sp[0] = (uint64_t)(uint32_t)result;
+        sp[0] = resultBits;
     }
     return m3Err_none;
 }
