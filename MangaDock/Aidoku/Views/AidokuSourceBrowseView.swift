@@ -64,6 +64,19 @@ struct AidokuSourceBrowseView: View {
         }
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            // 有 settings.json 的源才给设置入口（P1 静态渲染）
+            if !source.settings.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        AidokuSourceSettingsView(source: source)
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("图源设置")
+                }
+            }
+        }
         // 搜索框常驻显示：默认 drawer 要下拉才出现，真机上根本找不到
         .searchable(text: $query,
                     placement: .navigationBarDrawer(displayMode: .always),

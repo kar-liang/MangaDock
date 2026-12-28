@@ -26,8 +26,17 @@ struct AidokuSourceManifest: Decodable {
         var supportsTagSearch: Bool?
     }
 
+    /// source.json 的 listings：源声明的分类列表。
+    /// P1 只解析保留（浏览页仍走 search 空查询），
+    /// get_manga_list 接入时再用。
+    struct Listing: Decodable, Hashable {
+        var name: String?
+        var kind: String?
+    }
+
     var info: Info
     var config: Config?
+    var listings: [Listing]?
 }
 
 /// filters.json 的静态筛选器。MVP 只用 select 型；
@@ -126,6 +135,22 @@ struct InstalledAidokuSource: Codable, Identifiable, Hashable {
         else { return [] }
         return filters
     }
+
+    /// 静态设置项（settings.json），没有或解析失败返回空。
+    var settings: [AidokuSettingItem] {
+        let url = directoryURL.appendingPathComponent("settings.json")
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return AidokuSettingItem.parse(data)
+    }
+
+    /// 安装时落盘的 source.json（老版本安装的源没有这个文件，
+    /// 返回 nil，调用方按无 manifest 处理）。
+    var manifest: AidokuSourceManifest? {
+        let url = directoryURL.appendingPathComponent("source.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(
+            AidokuSourceManifest.self, from: data)
+    }
 }
 
 enum AidokuPaths {
@@ -173,9 +198,11 @@ enum AidokuPackage {
 
     struct Contents {
         var manifest: AidokuSourceManifest
+        var manifestData: Data
         var wasm: Data
         var icon: Data?
         var filters: Data?
+        var settings: Data?
     }
 
     /// 从 .aix 字节里取出需要的四个文件并校验。
@@ -243,8 +270,10 @@ enum AidokuPackage {
         }
 
         return Contents(manifest: manifest,
+                        manifestData: manifestData,
                         wasm: wasm,
                         icon: try entryData("Payload/icon.png"),
-                        filters: try entryData("Payload/filters.json"))
+                        filters: try entryData("Payload/filters.json"),
+                        settings: try entryData("Payload/settings.json"))
     }
 }
