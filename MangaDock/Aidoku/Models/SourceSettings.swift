@@ -15,7 +15,8 @@ import Foundation
 // - multi-select -> StringArray
 // - stepper      -> default 是整数存 Int、小数存 Float
 // - login/button/link/group/page 不注入默认值
-//   （login 流是 P3，P1 只静态展示）
+//   （login 的 basic 流 P3 已接，见 SourceLogin；
+//   web 登录是 P5，仍只占位展示）
 
 /// settings.json 里 default 的原始 JSON 值。
 enum AidokuJSONValue: Decodable, Equatable {
@@ -61,13 +62,15 @@ struct AidokuSettingItem: Decodable, Identifiable {
     var maximumValue: Double?
     var stepValue: Double?
     var url: String?
+    /// login 项的登录方式："basic" / "web" 等；老源可能不写。
+    var method: String?
 
     enum CodingKeys: String, CodingKey {
         case type, key, title, subtitle, footer
         case defaultValue = "default"
         case values, titles, items, placeholder
         case requires, requiresFalse
-        case minimumValue, maximumValue, stepValue, url
+        case minimumValue, maximumValue, stepValue, url, method
     }
 
     /// ForEach 身份：key 优先，没有 key 的容器用标题+类型。
@@ -79,6 +82,13 @@ struct AidokuSettingItem: Decodable, Identifiable {
 
     var isContainer: Bool {
         type == "group" || type == "page"
+    }
+
+    /// P3 只接 basic 登录：method 缺省按 basic 处理（老源的
+    /// login 项不写 method），web/oauth 等明确声明的其他方式
+    /// 不冒充 basic 表单，仍占位（web 是 P5）。
+    var isBasicLogin: Bool {
+        type == "login" && (method == nil || method == "basic")
     }
 
     /// 递归摊平（含容器自身，注入默认值时只取带 key 的叶子）。
