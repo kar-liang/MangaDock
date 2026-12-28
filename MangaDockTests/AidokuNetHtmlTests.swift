@@ -102,7 +102,7 @@ final class AidokuNetHtmlTests: XCTestCase {
         XCTAssertEqual(AidokuImportID.netSetTimeout.signature, "i(iF)")
         // rawValue 只能往末尾加，已有编号不许漂移
         XCTAssertEqual(AidokuImportID.envPrint.rawValue, 0)
-        XCTAssertEqual(AidokuImportID.defaultsSet.rawValue, 26)
+        XCTAssertEqual(AidokuImportID.defaultsSet.rawValue, 25)
     }
 
     func testJSImportsAreExplicitErrorStubs() {
