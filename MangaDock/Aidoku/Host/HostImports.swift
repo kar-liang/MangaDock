@@ -36,12 +36,15 @@ enum AidokuImportID: Int32 {
     case netGetURL
     case netGetHeader
     case envSleep
+    // 二期 P1 新增。只能往末尾加：rawValue 是桥接层 importID，
+    // 插队会让已有 import 全部错位。
+    case defaultsSet
 
     var module: String {
         switch self {
         case .envPrint, .envAbort, .envSleep: return "env"
         case .stdBufferLen, .stdReadBuffer, .stdDestroy: return "std"
-        case .defaultsGet: return "defaults"
+        case .defaultsGet, .defaultsSet: return "defaults"
         case .netInit, .netSetURL, .netSetHeader, .netSend,
              .netDataLen, .netReadData, .netHTML,
              .netGetStatusCode, .netSetBody, .netGetURL,
@@ -78,6 +81,7 @@ enum AidokuImportID: Int32 {
         case .netGetURL: return "get_url"
         case .netGetHeader: return "get_header"
         case .envSleep: return "sleep"
+        case .defaultsSet: return "set"
         }
     }
 
@@ -109,6 +113,7 @@ enum AidokuImportID: Int32 {
         case .netGetURL: return "i(i)"
         case .netGetHeader: return "i(iii)"
         case .envSleep: return "v(i)"
+        case .defaultsSet: return "i(iiii)"
         }
     }
 
@@ -141,6 +146,19 @@ struct GuestMemory {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// 读源传来的值缓冲：[len i32 LE][cap i32 LE][postcard 字节]，
+    /// len 含 8 字节头（defaults.set 的 valuePtr 就是这个布局）。
+    /// 长度异常一律返回 nil，不信任 guest 给的数字。
+    func readValueBuffer(ptr: Int32) -> Data? {
+        guard let header = read(ptr: ptr, length: 8) else { return nil }
+        let length = Int32(bitPattern: UInt32(header[0])
+            | UInt32(header[1]) << 8
+            | UInt32(header[2]) << 16
+            | UInt32(header[3]) << 24)
+        guard length >= 8, length <= 1024 * 1024 else { return nil }
+        return read(ptr: ptr + 8, length: length - 8)
+    }
+
     @discardableResult
     func write(ptr: Int32, data: Data) -> Bool {
         guard ptr >= 0, Int(ptr) + data.count <= size else { return false }
@@ -167,7 +185,7 @@ final class AidokuHostContext {
     /// 崩溃时能看出 guest 走到了哪一步。
     private var seenImports: Set<Int32> = []
     let session: URLSession
-    let defaults: UserDefaults
+    let defaults: AidokuHostDefaults
 
     init(sourceID: String) {
         self.sourceID = sourceID
@@ -181,8 +199,7 @@ final class AidokuHostContext {
         config.timeoutIntervalForResource = 60
         config.httpAdditionalHeaders = ["User-Agent": Self.userAgent]
         self.session = URLSession(configuration: config)
-        self.defaults = UserDefaults(
-            suiteName: "mangadock.aidoku.\(sourceID)") ?? .standard
+        self.defaults = AidokuHostDefaults(sourceID: sourceID)
     }
 
     // MARK: 分发
@@ -218,12 +235,28 @@ final class AidokuHostContext {
             descriptors.remove(arg(0))
             return 0
         case .defaultsGet:
-            guard let key = memory.readString(ptr: arg(0), length: arg(1))
+            guard let key = memory.readString(ptr: arg(0), length: arg(1)),
+                  !key.isEmpty
             else { return -1 }
-            guard let value = defaults.string(forKey: key) else { return -1 }
-            var writer = PostcardWriter()
-            writer.string(value)
-            return descriptors.put(.buffer(writer.data))
+            // 键不存在按规格返回 -2，源据此走自己的默认值分支
+            guard let value = defaults.value(forKey: key) else { return -2 }
+            return descriptors.put(.buffer(value.postcardData))
+        case .defaultsSet:
+            guard let key = memory.readString(ptr: arg(0), length: arg(1)),
+                  !key.isEmpty
+            else { return -1 }
+            let kind = arg(2)
+            if kind == 6 {
+                // Null = 删键，valuePtr 为 0
+                defaults.setValue(nil, forKey: key)
+                return 0
+            }
+            guard let postcard = memory.readValueBuffer(ptr: arg(3)),
+                  let value = AidokuDefaultsValue.decode(
+                    kind: kind, postcard: postcard)
+            else { return -3 }
+            defaults.setValue(value, forKey: key)
+            return 0
         case .netInit:
             let methods = ["GET", "POST", "PUT", "HEAD", "DELETE",
                            "PATCH", "OPTIONS", "CONNECT", "TRACE"]

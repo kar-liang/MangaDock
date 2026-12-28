@@ -98,6 +98,25 @@ final class AidokuSourceStore: ObservableObject {
             try? FileManager.default.removeItem(
                 at: directory.appendingPathComponent("filters.json"))
         }
+        // settings.json / source.json 一并落盘：设置页渲染、
+        // defaults 默认值注入、listings 都读它们
+        if let settings = contents.settings {
+            try? settings.write(
+                to: directory.appendingPathComponent("settings.json"),
+                options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent("settings.json"))
+        }
+        try? contents.manifestData.write(
+            to: directory.appendingPathComponent("source.json"),
+            options: .atomic)
+
+        // 注入 settings.json 默认值 + languages（只补缺失的键，
+        // 更新源时不覆盖用户已改的值）
+        AidokuHostDefaults(sourceID: entry.id).injectDefaults(
+            settings: contents.settings.map(AidokuSettingItem.parse) ?? [],
+            languages: contents.manifest.info.languages)
 
         let record = InstalledAidokuSource(
             id: entry.id,
@@ -120,6 +139,9 @@ final class AidokuSourceStore: ObservableObject {
     func remove(sourceID: String) {
         installed.removeAll(where: { $0.id == sourceID })
         runners.removeValue(forKey: sourceID)
+        // defaults 一并清掉（含 Keychain 里的凭据类键），
+        // 删了源还留着 token 没道理
+        AidokuHostDefaults(sourceID: sourceID).removeAll()
         try? FileManager.default.removeItem(
             at: AidokuPaths.sourceDirectory(id: sourceID))
         saveInstalled()
@@ -133,6 +155,11 @@ final class AidokuSourceStore: ObservableObject {
             throw AidokuError.message("图源未安装")
         }
         AppLog.breadcrumb(.aidoku, "创建图源 runner \(source.name)（\(sourceID)）")
+        // 兜底注入默认值（只补缺失键）：P1 之前安装的源更新后
+        // 第一次跑起来时，settings 默认值也要在
+        AidokuHostDefaults(sourceID: sourceID).injectDefaults(
+            settings: source.settings,
+            languages: source.manifest?.info.languages)
         let runner = AidokuSourceRunner(source: source)
         runners[sourceID] = runner
         return runner
