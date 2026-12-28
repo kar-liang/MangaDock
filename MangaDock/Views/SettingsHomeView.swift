@@ -112,6 +112,7 @@ struct ReadingSettingsView: View {
     @AppStorage("mangadock.tab.files") private var showFilesTab = true
     @AppStorage("mangadock.bangumi.enabled") private var bangumiEnabled = true
     @AppStorage("mangadock.bangumi.base") private var bangumiBase = ""
+    @State private var bangumiTestResult: String?
 
     var body: some View {
         Form {
@@ -198,6 +199,32 @@ struct ReadingSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .onChange(of: bangumiBase) { _, _ in
+                        // 地址变了，旧的「没匹配上」记录作废重匹
+                        BangumiClient.shared.clearNegativeMappings()
+                        bangumiTestResult = nil
+                    }
+                Button {
+                    bangumiTestResult = "测试中…"
+                    Task {
+                        let ok = await BangumiClient.shared.testConnection()
+                        bangumiTestResult = ok
+                            ? "连接正常"
+                            : "连不上：检查地址格式（形如 https://域名/bgm/v0）或网络/代理"
+                    }
+                } label: {
+                    HStack {
+                        Text("测试连接")
+                        Spacer()
+                        if let bangumiTestResult {
+                            Text(bangumiTestResult)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
                 Button("清除元数据缓存") {
                     BangumiClient.shared.clearCache()
                     BangumiImageCache.shared.clear()

@@ -53,7 +53,7 @@ struct BangumiSubject: Codable, Identifiable, Hashable {
 
     /// 封面地址，挑一个分辨率够用又不浪费流量的。
     var coverURL: URL? {
-        for candidate in [images?.medium, images?.common, images?.large, images?.small] {
+        for candidate in [images?.large, images?.common, images?.medium, images?.small] {
             if let s = candidate, let url = URL(string: s) { return url }
         }
         return nil
@@ -166,8 +166,15 @@ final class BangumiClient {
     // MARK: Settings
 
     private var baseURL: String {
-        let saved = UserDefaults.standard.string(forKey: "mangadock.bangumi.base") ?? ""
-        return saved.isEmpty ? Self.defaultBase : saved
+        let saved = (UserDefaults.standard
+            .string(forKey: "mangadock.bangumi.base") ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard !saved.isEmpty else { return Self.defaultBase }
+        // 容错：没写 scheme 补 https，末尾斜杠去掉（拼路径会双斜杠）
+        var base = saved
+        if !base.contains("://") { base = "https://" + base }
+        while base.hasSuffix("/") { base.removeLast() }
+        return base
     }
 
     var isEnabled: Bool {
@@ -230,7 +237,15 @@ final class BangumiClient {
             return await detail(id: cached)
         }
 
-        guard let found = await search(name: name) else {
+        let found: BangumiSubject?
+        do {
+            found = try await search(name: name)
+        } catch {
+            // 网络失败不记 -1：之前一次失败就永久放弃自动匹配，
+            // 地址改对了也不再重试，只能手动关联
+            return nil
+        }
+        guard let found else {
             var map = mapping
             map[seriesURL] = -1
             mapping = map
@@ -245,7 +260,7 @@ final class BangumiClient {
 
     /// 手动搜索：返回候选列表，交给用户挑。
     func candidates(for name: String) async -> [BangumiSubject] {
-        await searchAll(name: name, limit: 12)
+        (try? await searchAll(name: name, limit: 12)) ?? []
     }
 
     // MARK: Cover for the shelf
@@ -299,7 +314,9 @@ final class BangumiClient {
     }
 
     func detail(id: Int) async -> BangumiSubject? {
-        if let cached = loadCached(id: id) { return cached }
+        // 缓存里是搜索结果形状（无简介/评分）时重新拉详情覆盖
+        if let cached = loadCached(id: id),
+           !(cached.summary ?? "").isEmpty { return cached }
 
         guard let url = URL(string: "\(baseURL)/subjects/\(id)") else { return nil }
         guard let data = await get(url) else { return nil }
@@ -330,8 +347,8 @@ final class BangumiClient {
         let data: [BangumiSubject]?
     }
 
-    private func search(name: String) async -> BangumiSubject? {
-        let list = await searchAll(name: name, limit: 6)
+    private func search(name: String) async throws -> BangumiSubject? {
+        let list = try await searchAll(name: name, limit: 6)
         guard let first = list.first else { return nil }
         // 只在名字对得上时才自动采用。对不上就让用户手动选，
         // 免得把「一人之下」链接成完全无关的条目。
@@ -339,8 +356,13 @@ final class BangumiClient {
         return first
     }
 
-    private func searchAll(name: String, limit: Int) async -> [BangumiSubject] {
-        guard let url = URL(string: "\(baseURL)/search/subjects?limit=\(limit)") else { return [] }
+    private enum SearchError: Error { case transport }
+
+    private func searchAll(name: String, limit: Int) async throws
+        -> [BangumiSubject] {
+        guard let url = URL(string: "\(baseURL)/search/subjects?limit=\(limit)") else {
+            throw SearchError.transport
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -349,7 +371,9 @@ final class BangumiClient {
         let body: [String: Any] = ["keyword": name, "filter": ["type": [1]]]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        guard let data = await get(request) else { return [] }
+        guard let data = await get(request) else {
+            throw SearchError.transport
+        }
         return (try? JSONDecoder().decode(SearchResponse.self, from: data))?.data ?? []
     }
 
@@ -391,12 +415,14 @@ final class BangumiClient {
         do {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                AppLog.warn(.net, "Bangumi 请求失败 状态 \((response as? HTTPURLResponse)?.statusCode ?? -1) \(request.url.map { AppLog.redactURL($0) } ?? "")")
                 lastNetworkFailure = Date()
                 return nil
             }
             lastNetworkFailure = nil
             return data
         } catch {
+            AppLog.warn(.net, "Bangumi 请求出错 \(error.localizedDescription) \(request.url.map { AppLog.redactURL($0) } ?? "")")
             lastNetworkFailure = Date()
             return nil
         }
@@ -434,6 +460,16 @@ final class BangumiClient {
     }
 
     /// 清掉磁盘上的条目缓存（映射保留）。
+    /// 设置页「测试连接」：打一发搜索，通不通当场知道。
+    func testConnection() async -> Bool {
+        (try? await searchAll(name: "一人之下", limit: 1)) != nil
+    }
+
+    /// 地址改了之后旧的「没匹配上」记录作废，允许重新自动匹配。
+    func clearNegativeMappings() {
+        mapping = mapping.filter { $0.value > 0 }
+    }
+
     func clearCache() {
         guard let files = try? FileManager.default.contentsOfDirectory(at: cacheFolder,
                                                                      includingPropertiesForKeys: nil) else { return }

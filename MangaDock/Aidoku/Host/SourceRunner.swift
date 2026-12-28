@@ -61,9 +61,10 @@ final class AidokuSourceRunner {
         -> (entries: [AidokuManga], hasNextPage: Bool) {
         let cacheKey = "search|\(sourceID)|\(query ?? "")|\(page)|"
             + filters.map { String(describing: $0) }.joined(separator: ",")
+        // 列表永久缓存（Yuan 定）：新内容靠下拉刷新强制现拉
         if !forceRefresh,
-           let cached = AidokuDataCache.shared.read(
-               SearchCache.self, key: cacheKey, maxAge: 600) {
+           let cached = AidokuDataCache.shared.readStale(
+               SearchCache.self, key: cacheKey) {
             return (cached.entries, cached.hasNextPage)
         }
         do {

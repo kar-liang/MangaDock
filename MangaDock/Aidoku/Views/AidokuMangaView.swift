@@ -22,6 +22,7 @@ struct AidokuMangaView: View {
     @State private var bangumiLoading = false
     @State private var bangumiTried = false
     @State private var showBangumiPicker = false
+    @State private var summaryExpanded = false
 
     /// Bangumi 关联键：借用 WebDAV 的 seriesURL 槽位，图源用伪 URL 区分。
     private var bangumiKey: String { "aidoku://\(source.id)/\(manga.key)" }
@@ -66,14 +67,6 @@ struct AidokuMangaView: View {
         List {
             headerSection
             actionSection
-            if let description = manga.description, !description.isEmpty,
-               bangumi == nil {
-                Section("简介") {
-                    Text(description)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
-            }
             bangumiSection
             charactersSection
             chaptersSection
@@ -96,6 +89,11 @@ struct AidokuMangaView: View {
                 bangumiTried = true
                 bangumiCharacters = []
                 Task {
+                    // 搜索结果没有简介/评分，补拉详情再合并显示
+                    if let full = await BangumiClient.shared
+                        .detail(id: picked.id) {
+                        bangumi = full
+                    }
                     bangumiCharacters = await BangumiClient.shared
                         .characters(subjectID: picked.id)
                 }
@@ -148,6 +146,45 @@ struct AidokuMangaView: View {
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
+                    if let bangumi {
+                        HStack(spacing: 8) {
+                            if let score = bangumi.rating?.score,
+                               score > 0 {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.orange)
+                                    Text(String(format: "%.1f", score))
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundColor(.orange)
+                                }
+                            }
+                            if let total = bangumi.rating?.total,
+                               total > 0 {
+                                Text("\(total) 人评分")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            if let date = bangumi.date, !date.isEmpty {
+                                Text(date)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        if joinedNames(manga.authors) == nil,
+                           let authors = bangumi.authors {
+                            Text("作者：\(authors)")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        if let publisher = bangumi.publisher {
+                            Text(publisher)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                     HStack(spacing: 8) {
                         if let statusText = manga.statusText {
                             Text(statusText)
@@ -186,7 +223,41 @@ struct AidokuMangaView: View {
                 .listRowInsets(EdgeInsets())
                 .listRowSeparator(.hidden)
             }
+
+            if let summary = mergedSummary {
+                Text(summary)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .lineSpacing(2)
+                    .lineLimit(summaryExpanded ? nil : 3)
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            summaryExpanded.toggle()
+                        }
+                    }
+                    .listRowSeparator(.hidden)
+            }
+        } footer: {
+            if bangumi != nil {
+                HStack {
+                    Text("元数据来自 Bangumi")
+                    Spacer()
+                    Button("更换") { showBangumiPicker = true }
+                        .font(.footnote)
+                }
+            }
         }
+    }
+
+    /// 简介合并：源简介优先，没有用 Bangumi 的。
+    private var mergedSummary: String? {
+        if let description = manga.description, !description.isEmpty {
+            return description
+        }
+        if let summary = bangumi?.summary, !summary.isEmpty {
+            return summary
+        }
+        return nil
     }
 
     private func joinedNames(_ names: [String]?) -> String? {
@@ -251,17 +322,9 @@ struct AidokuMangaView: View {
     /// 匹配不到就降级成手动关联入口，不挡阅读。
     @ViewBuilder
     private var bangumiSection: some View {
-        if let bangumi {
-            Section {
-                BangumiCard(subject: bangumi)
-            } footer: {
-                HStack {
-                    Text("元数据来自 Bangumi")
-                    Spacer()
-                    Button("更换") { showBangumiPicker = true }
-                        .font(.footnote)
-                }
-            }
+        // 有数据时已合并进头部，这里只剩加载中/手动关联两种状态
+        if bangumi != nil {
+            EmptyView()
         } else if bangumiLoading {
             Section {
                 HStack(spacing: 8) {
@@ -302,6 +365,14 @@ struct AidokuMangaView: View {
             .cachedSubject(forSeriesURL: bangumiKey) {
             bangumi = cached
             bangumiTried = true
+            if (cached.summary ?? "").isEmpty {
+                Task {
+                    if let full = await BangumiClient.shared
+                        .detail(id: cached.id) {
+                        bangumi = full
+                    }
+                }
+            }
             if let chars = BangumiClient.shared
                 .cachedCharacters(subjectID: cached.id) {
                 bangumiCharacters = chars
