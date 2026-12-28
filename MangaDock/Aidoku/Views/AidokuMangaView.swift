@@ -292,7 +292,6 @@ struct AidokuMangaView: View {
     }
 
     @ViewBuilder
-    @ViewBuilder
     private var shelfButton: some View {
         let onShelf = store.isOnShelf(sourceID: source.id, mangaKey: manga.key)
         // 已在书架就不显示移出按钮（书架页长按可移除，Yuan 定）
