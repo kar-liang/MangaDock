@@ -33,9 +33,11 @@ struct AidokuSourceSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    @ViewBuilder
-    private func section(for item: AidokuSettingItem) -> some View {
+    // row 会递归调用自身（group 嵌套/page 子页），some View 推导
+    // 会自引用报错，统一用 AnyView 断开
+    private func section(for item: AidokuSettingItem) -> AnyView {
         if item.type == "group" {
+            return AnyView(
             Section {
                 ForEach(Array((item.items ?? []).enumerated()),
                         id: \.offset) { _, child in
@@ -47,18 +49,22 @@ struct AidokuSourceSettingsView: View {
                 if let title = item.title { Text(title) }
             } footer: {
                 if let footer = item.footer { Text(footer) }
-            }
+            })
         } else {
-            Section {
+            return AnyView(Section {
                 row(for: item)
             } footer: {
                 if let footer = item.footer { Text(footer) }
-            }
+            })
         }
     }
 
+    private func row(for item: AidokuSettingItem) -> AnyView {
+        AnyView(rowContent(for: item))
+    }
+
     @ViewBuilder
-    private func row(for item: AidokuSettingItem) -> some View {
+    private func rowContent(for item: AidokuSettingItem) -> some View {
         switch item.type {
         case "group":
             // group 嵌在 group 里时摊开渲染子项
