@@ -11,8 +11,19 @@ enum StepOutcome {
     case loadNextChapter
 }
 
+/// 图源阅读上下文：章节列表 + 按章取页 + 进度回调。
+/// 老阅读器借此给图源用，取页走 ComicPageSource 适配器。
+struct AidokuReaderContext {
+    var items: [WebDAVItem]
+    var startIndex: Int
+    var startPage: Int
+    var prepare: (Int) async throws -> ComicPageSource
+    var onProgress: (Int, Int) -> Void
+}
+
 @MainActor
 final class ReaderModel: ObservableObject {
+    var aidoku: AidokuReaderContext?
     @Published private(set) var currentItem: WebDAVItem
     @Published private(set) var series: [WebDAVItem] = []
     @Published private(set) var seriesIndex: Int = 0
@@ -38,8 +49,9 @@ final class ReaderModel: ObservableObject {
     /// even after LazyVStack throws the page view away.
     private var pageAspects: [Int: CGFloat] = [:]
 
-    init(item: WebDAVItem) {
+    init(item: WebDAVItem, aidoku: AidokuReaderContext? = nil) {
         currentItem = item
+        self.aidoku = aidoku
         imageCache.countLimit = 12
         // Budget by BYTES, not by entry count: one 2200px webtoon page is
         // ~25 MB decoded, so "10 items" could mean 250 MB and iOS would start
@@ -161,6 +173,41 @@ final class ReaderModel: ObservableObject {
             errorMessage = Self.message(for: error)
             isLoading = false
         }
+    }
+
+    /// 图源入口：章节列表现成，取页走适配器闭包。
+    func startAidoku() async {
+        guard let aidoku else { return }
+        isLoading = true
+        errorMessage = nil
+        chapterError = nil
+        series = aidoku.items
+        seriesIndex = min(max(0, aidoku.startIndex),
+                          max(0, aidoku.items.count - 1))
+        do {
+            let prepared = try await aidoku.prepare(seriesIndex)
+            adopt(item: series[seriesIndex], source: prepared,
+                  startPage: aidoku.startPage)
+            await warmVisiblePages()
+            isLoading = false
+        } catch {
+            errorMessage = Self.message(for: error)
+            isLoading = false
+        }
+    }
+
+    /// 按当前模式取一章的页源（图源走闭包，其余走 prepare）。
+    private func prepareAny(item: WebDAVItem, index: Int,
+                            silent: Bool = false) async throws
+        -> ComicPageSource {
+        if let aidoku {
+            return try await aidoku.prepare(index)
+        }
+        guard let client else {
+            throw ZipError.unsupported("阅读器未就绪")
+        }
+        return try await prepare(item: item, client: client,
+                                 silent: silent)
     }
 
     private func prepareLocal(item: WebDAVItem) async throws -> ComicPageSource {
@@ -383,7 +430,7 @@ final class ReaderModel: ObservableObject {
     /// Background-prepares the next chapter once the reader is near the end,
     /// so tapping/overscrolling into it is instant.
     func preloadNextChapterIfNeeded() {
-        guard let client, pageCount > 0, index >= pageCount - Self.preloadTrigger else { return }
+        guard pageCount > 0, index >= pageCount - Self.preloadTrigger else { return }
         let target = seriesIndex + 1
         guard target >= 0, target < series.count else { return }
         guard preparedNext?.index != target, !preloadingNext else { return }
@@ -393,13 +440,13 @@ final class ReaderModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             defer { self.preloadingNext = false }
-            guard let source = try? await self.prepare(item: item, client: client, silent: true) else {
+            guard let source = try? await self.prepareAny(item: item, index: target, silent: true) else {
                 return
             }
             self.preparedNext = (target, source)
             // 只对远程目录源预取。本地解压 / PDF 渲染本来就不用等网络，
             // 预取纯属浪费 IO 和 CPU。
-            if source is FolderComicSource {
+            if source is FolderComicSource || source is AidokuComicSource {
                 await Self.fetchLeadingPages(of: source)
             }
         }
@@ -418,7 +465,7 @@ final class ReaderModel: ObservableObject {
     /// `advanceChapter` it can move an arbitrary distance.
     @discardableResult
     func jump(to target: Int, startPage: Int = 0) async -> Bool {
-        guard let client, target >= 0, target < series.count, target != seriesIndex else {
+        guard target >= 0, target < series.count, target != seriesIndex else {
             return false
         }
 
@@ -427,7 +474,7 @@ final class ReaderModel: ObservableObject {
         isLoading = true
 
         do {
-            let prepared = try await prepare(item: item, client: client)
+            let prepared = try await prepareAny(item: item, index: target)
             adopt(item: item, source: prepared, startPage: startPage)
             seriesIndex = target
             await warmVisiblePages()
@@ -443,7 +490,6 @@ final class ReaderModel: ObservableObject {
 
     @discardableResult
     func advanceChapter(direction: Int) async -> Bool {
-        guard let client else { return false }
         let target = seriesIndex + direction
         guard target >= 0, target < series.count else { return false }
 
@@ -459,7 +505,7 @@ final class ReaderModel: ObservableObject {
         isLoading = true
 
         do {
-            let prepared = try await prepare(item: series[target], client: client)
+            let prepared = try await prepareAny(item: series[target], index: target)
             adopt(item: series[target], source: prepared, startPage: 0)
             seriesIndex = target
             await warmVisiblePages()

@@ -10,6 +10,7 @@ struct AidokuMangaView: View {
     let initialManga: AidokuManga
 
     @ObservedObject private var store = AidokuSourceStore.shared
+    @ObservedObject private var downloads = AidokuDownloadStore.shared
 
     @State private var manga: AidokuManga
     @State private var runner: AidokuSourceRunner?
@@ -101,12 +102,13 @@ struct AidokuMangaView: View {
         }
         .fullScreenCover(item: $readerTarget) { target in
             if let runner {
-                AidokuReaderView(source: source,
-                                 manga: manga,
-                                 chapters: readingChapters,
-                                 startIndex: target.index,
-                                 startPage: target.startPage,
-                                 runner: runner)
+                AidokuLegacyReaderView(source: source,
+                                       manga: manga,
+                                       chapters: readingChapters,
+                                       startIndex: target.index,
+                                       startPage: target.startPage,
+                                       runner: runner,
+                                       store: store)
             } else {
                 // 章节都加载出来了 runner 必然在，这里只是兜底不留空白页
                 readerUnavailable
@@ -290,10 +292,13 @@ struct AidokuMangaView: View {
     }
 
     @ViewBuilder
+    @ViewBuilder
     private var shelfButton: some View {
         let onShelf = store.isOnShelf(sourceID: source.id, mangaKey: manga.key)
-        // 有续读按钮时书架按钮降为次要样式，视觉重心给续读
-        if continueChapter == nil {
+        // 已在书架就不显示移出按钮（书架页长按可移除，Yuan 定）
+        if onShelf {
+            EmptyView()
+        } else if continueChapter == nil {
             Button {
                 store.toggleShelf(sourceID: source.id, manga: manga)
             } label: {
@@ -429,6 +434,28 @@ struct AidokuMangaView: View {
                         chapterRow(chapter)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if downloads.isDownloaded(
+                            sourceID: source.id, mangaKey: manga.key,
+                            chapterKey: chapter.key) {
+                            Button(role: .destructive) {
+                                downloads.delete(
+                                    sourceID: source.id,
+                                    mangaKey: manga.key,
+                                    chapterKey: chapter.key)
+                            } label: {
+                                Label("删除下载",
+                                      systemImage: "trash")
+                            }
+                        } else {
+                            Button {
+                                Task { await downloadChapter(chapter) }
+                            } label: {
+                                Label("下载本章",
+                                      systemImage: "arrow.down.circle")
+                            }
+                        }
+                    }
                     // 行内边距收窄，让按钮命中区尽量铺满整行
                     .listRowInsets(EdgeInsets(top: 2, leading: 16,
                                               bottom: 2, trailing: 16))
@@ -472,6 +499,20 @@ struct AidokuMangaView: View {
                 }
             }
             Spacer(minLength: 8)
+            if let progress = downloads.progress(
+                sourceID: source.id, mangaKey: manga.key,
+                chapterKey: chapter.key) {
+                Text("下载中 \(Int(progress * 100))%")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else if downloads.isDownloaded(
+                sourceID: source.id, mangaKey: manga.key,
+                chapterKey: chapter.key) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(.green)
+                    .accessibilityLabel("已下载")
+            }
             if chapter.locked {
                 Label("锁定", systemImage: "lock.fill")
                     .font(.caption)
@@ -491,6 +532,12 @@ struct AidokuMangaView: View {
         .frame(minHeight: 48)
         // 整行可点，不只是标题文字那一小块
         .contentShape(Rectangle())
+    }
+
+    private func downloadChapter(_ chapter: AidokuChapter) async {
+        guard let runner else { return }
+        await downloads.download(sourceID: source.id, manga: manga,
+                                 chapter: chapter, runner: runner)
     }
 
     private func chapterDateText(_ chapter: AidokuChapter) -> String? {

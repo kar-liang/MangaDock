@@ -27,8 +27,9 @@ struct ReaderView: View {
     /// 预载翻译的串行任务。翻页时取消重排，一次只推进一页。
     @State private var prefetchTask: Task<Void, Never>?
 
-    init(item: WebDAVItem) {
-        _model = StateObject(wrappedValue: ReaderModel(item: item))
+    init(item: WebDAVItem, aidoku: AidokuReaderContext? = nil) {
+        _model = StateObject(
+            wrappedValue: ReaderModel(item: item, aidoku: aidoku))
     }
 
     /// Settings decides the opening mode; the toolbar toggle only overrides it
@@ -642,6 +643,10 @@ struct ReaderView: View {
 
     private func reload() async {
         jumpAllowedAfter = Date().addingTimeInterval(0.8)
+        if model.aidoku != nil {
+            await model.startAidoku()
+            return
+        }
         if model.currentItem.url.isFileURL {
             await model.startLocal(startPage: store.recentPage(for: model.currentItem.url))
             return
@@ -656,6 +661,10 @@ struct ReaderView: View {
     }
 
     private func saveProgress(page: Int) {
+        if let aidoku = model.aidoku {
+            aidoku.onProgress(model.seriesIndex, page)
+            return
+        }
         store.recordPage(url: model.currentItem.url,
                          name: model.currentItem.displayName,
                          page: page,

@@ -330,14 +330,17 @@ final class BangumiClient {
     // MARK: Characters
 
     func characters(subjectID: Int) async -> [BangumiCharacter] {
-        if let cached = cachedCharacters(subjectID: subjectID) { return cached }
+        if let cached = cachedCharacters(subjectID: subjectID),
+           !cached.isEmpty { return cached }
 
         guard let url = URL(string: "\(baseURL)/subjects/\(subjectID)/characters") else { return [] }
         guard let data = await get(url) else { return [] }
         guard let list = try? JSONDecoder().decode([BangumiCharacter].self, from: data) else {
             return []
         }
-        saveCachedCharacters(subjectID: subjectID, data: data)
+        if !list.isEmpty {
+            saveCachedCharacters(subjectID: subjectID, data: data)
+        }
         return list
     }
 
