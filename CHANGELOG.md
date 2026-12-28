@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.50 (build 186)
+
+- MIWU 二期 P2（爱芮）：net/html import 补齐（set_timeout/send_all、html.parse 等、send_partial_result 实做）、parse_date、js 错误桩。
+
 ## 3.49 (build 185)
 
 - MIWU 二期 P1（爱芮）：图源 defaults 类型化存储（凭据走 Keychain、按源隔离）、settings.json 解析与设置页静态渲染可编辑、浏览页设置入口。

@@ -29,6 +29,8 @@ final class AidokuHostRequest {
     var statusCode: Int?
     var finalURL: String?
     var responseHeaders: [String: String] = [:]
+    /// net.set_timeout 设的秒数（已钳制）；nil 用宿主默认 30 秒。
+    var timeout: TimeInterval?
 
     init(method: String) {
         self.method = method
@@ -53,6 +55,9 @@ final class DescriptorStore {
         objects[id] = descriptor
         return id
     }
+
+    /// 当前句柄数（泄漏检查/测试用）。
+    var count: Int { objects.count }
 
     func get(_ id: Int32) -> AidokuDescriptor? {
         objects[id]

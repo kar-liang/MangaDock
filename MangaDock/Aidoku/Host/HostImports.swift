@@ -3,9 +3,10 @@ import SwiftSoup
 
 // MARK: - Host imports 实现
 //
-// 包子漫画用到的 20 个 import，语义与错误码照探针（probe.py）实现，
-// 探针已用真实 .aix + 真实站点验证过。注册表是数据驱动的，
-// 二期给 MIWU 加 js/login 等 import 时往表里加行 + 加 case 即可。
+// 包子漫画用到的 import，语义与错误码照探针（probe.py）实现，
+// 探针已用真实 .aix + 真实站点验证过。注册表是数据驱动的。
+// 二期 P2 补齐 MIWU 40 个 import 的注册：net/html/std/env 实做，
+// js 6 个先注册错误桩（P4/P5 再实做），缺注册会实例化失败。
 //
 // 所有 import 都在源的串行 WASM 队列线程上执行；net.send 在这里
 // 同步等 URLSession 完成（信号量），所以绝不能在主线程调 WASM。
@@ -39,18 +40,45 @@ enum AidokuImportID: Int32 {
     // 二期 P1 新增。只能往末尾加：rawValue 是桥接层 importID，
     // 插队会让已有 import 全部错位。
     case defaultsSet
+    // 二期 P2 新增，同样只能往末尾加。
+    case envSendPartialResult
+    case stdCurrentDate
+    case stdParseDate
+    case netSetTimeout
+    case netSendAll
+    case htmlParse
+    case htmlParseFragment
+    case htmlInnerHTML
+    case htmlData
+    case htmlHasClass
+    case htmlSetText
+    // js 是 P4/P5 的范围，P2 只注册错误桩保证 MIWU 能实例化，
+    // 源真调到时返回明确错误码并记日志，不假装成功。
+    case jsContextCreate
+    case jsContextEval
+    case jsWebViewCreate
+    case jsWebViewLoad
+    case jsWebViewEval
+    case jsWebViewGetCookies
 
     var module: String {
         switch self {
-        case .envPrint, .envAbort, .envSleep: return "env"
-        case .stdBufferLen, .stdReadBuffer, .stdDestroy: return "std"
+        case .envPrint, .envAbort, .envSleep,
+             .envSendPartialResult: return "env"
+        case .stdBufferLen, .stdReadBuffer, .stdDestroy,
+             .stdCurrentDate, .stdParseDate: return "std"
         case .defaultsGet, .defaultsSet: return "defaults"
         case .netInit, .netSetURL, .netSetHeader, .netSend,
              .netDataLen, .netReadData, .netHTML,
              .netGetStatusCode, .netSetBody, .netGetURL,
-             .netGetHeader: return "net"
+             .netGetHeader, .netSetTimeout, .netSendAll: return "net"
         case .htmlSelect, .htmlSelectFirst, .htmlSize, .htmlGet,
-             .htmlParent, .htmlAttr, .htmlText: return "html"
+             .htmlParent, .htmlAttr, .htmlText,
+             .htmlParse, .htmlParseFragment, .htmlInnerHTML,
+             .htmlData, .htmlHasClass, .htmlSetText: return "html"
+        case .jsContextCreate, .jsContextEval, .jsWebViewCreate,
+             .jsWebViewLoad, .jsWebViewEval,
+             .jsWebViewGetCookies: return "js"
         }
     }
 
@@ -82,10 +110,27 @@ enum AidokuImportID: Int32 {
         case .netGetHeader: return "get_header"
         case .envSleep: return "sleep"
         case .defaultsSet: return "set"
+        case .envSendPartialResult: return "send_partial_result"
+        case .stdCurrentDate: return "current_date"
+        case .stdParseDate: return "parse_date"
+        case .netSetTimeout: return "set_timeout"
+        case .netSendAll: return "send_all"
+        case .htmlParse: return "parse"
+        case .htmlParseFragment: return "parse_fragment"
+        case .htmlInnerHTML: return "html"
+        case .htmlData: return "data"
+        case .htmlHasClass: return "has_class"
+        case .htmlSetText: return "set_text"
+        case .jsContextCreate: return "context_create"
+        case .jsContextEval: return "context_eval"
+        case .jsWebViewCreate: return "webview_create"
+        case .jsWebViewLoad: return "webview_load"
+        case .jsWebViewEval: return "webview_eval"
+        case .jsWebViewGetCookies: return "webview_get_cookies"
         }
     }
 
-    /// Wasm3 签名格式：返回类型(参数类型)，i=i32 v=void
+    /// Wasm3 签名格式：返回类型(参数类型)，i=i32 F=f64 v=void
     var signature: String {
         switch self {
         case .envPrint: return "v(ii)"
@@ -114,6 +159,23 @@ enum AidokuImportID: Int32 {
         case .netGetHeader: return "i(iii)"
         case .envSleep: return "v(i)"
         case .defaultsSet: return "i(iiii)"
+        case .envSendPartialResult: return "v(i)"
+        case .stdCurrentDate: return "F()"
+        case .stdParseDate: return "F(iiiiiiii)"
+        case .netSetTimeout: return "i(iF)"
+        case .netSendAll: return "i(ii)"
+        case .htmlParse: return "i(iiii)"
+        case .htmlParseFragment: return "i(iiii)"
+        case .htmlInnerHTML: return "i(i)"
+        case .htmlData: return "i(i)"
+        case .htmlHasClass: return "i(iii)"
+        case .htmlSetText: return "i(iii)"
+        case .jsContextCreate: return "i()"
+        case .jsContextEval: return "i(iii)"
+        case .jsWebViewCreate: return "i()"
+        case .jsWebViewLoad: return "i(ii)"
+        case .jsWebViewEval: return "i(iii)"
+        case .jsWebViewGetCookies: return "i(i)"
         }
     }
 
@@ -126,6 +188,14 @@ enum AidokuImportID: Int32 {
         }
         return result
     }
+}
+
+/// import 返回值：多数是 i32，std.current_date / parse_date 是 f64。
+/// 桥接层把两者都装进 uint64 槽位（f64 用位模式），trap 单独表示。
+enum AidokuImportResult: Equatable {
+    case int32(Int32)
+    case double(Double)
+    case trap
 }
 
 /// guest 线性内存的安全访问。指针和长度都来自第三方代码，
@@ -186,8 +256,12 @@ final class AidokuHostContext {
     private var seenImports: Set<Int32> = []
     let session: URLSession
     let defaults: AidokuHostDefaults
+    /// env.send_partial_result 最近一次回送的 postcard 数据（只读拷贝，
+    /// 所有权仍归 guest，宿主不调 free_result）。UI 承接是后续阶段，
+    /// P2 先捕获留存，避免源调到时无注册而 trap。
+    private(set) var lastPartialResult: Data?
 
-    init(sourceID: String) {
+    init(sourceID: String, defaults: AidokuHostDefaults? = nil) {
         self.sourceID = sourceID
         let config = URLSessionConfiguration.ephemeral
         // 每源独立 cookie 罐：源之间不能互相读到登录态（当前 MVP
@@ -199,20 +273,43 @@ final class AidokuHostContext {
         config.timeoutIntervalForResource = 60
         config.httpAdditionalHeaders = ["User-Agent": Self.userAgent]
         self.session = URLSession(configuration: config)
-        self.defaults = AidokuHostDefaults(sourceID: sourceID)
+        self.defaults = defaults ?? AidokuHostDefaults(sourceID: sourceID)
     }
 
     // MARK: 分发
 
-    func dispatch(importID: Int32, args: [Int32],
-                  memory: GuestMemory) -> Int32 {
-        guard let id = AidokuImportID(rawValue: importID) else { return -1 }
+    func dispatch(importID: Int32, args: [UInt64],
+                  memory: GuestMemory) -> AidokuImportResult {
+        guard let id = AidokuImportID(rawValue: importID) else {
+            return .int32(-1)
+        }
         if seenImports.insert(importID).inserted {
             AppLog.breadcrumb(.aidoku,
                               "[\(sourceID)] 首次 import \(id.module).\(id.name)")
         }
+        switch id {
+        case .envAbort:
+            AppLog.error(.aidoku, "[\(sourceID)] 源调用了 abort")
+            return .trap
+        case .stdCurrentDate:
+            return .double(Date().timeIntervalSince1970)
+        case .stdParseDate:
+            return .double(parseDate(args: args, memory: memory))
+        default:
+            return .int32(dispatchInt32(id: id, args: args,
+                                        memory: memory))
+        }
+    }
+
+    private func dispatchInt32(id: AidokuImportID, args: [UInt64],
+                               memory: GuestMemory) -> Int32 {
         func arg(_ index: Int) -> Int32 {
-            index < args.count ? args[index] : 0
+            guard index < args.count else { return 0 }
+            return Int32(bitPattern: UInt32(truncatingIfNeeded: args[index]))
+        }
+        func argDouble(_ index: Int) -> Double {
+            guard index < args.count else { return 0 }
+            return Double(bitPattern: args[index])
         }
         switch id {
         case .envPrint:
@@ -220,9 +317,9 @@ final class AidokuHostContext {
                 AppLog.info(.aidoku, "[\(sourceID)] \(text)")
             }
             return 0
-        case .envAbort:
-            AppLog.error(.aidoku, "[\(sourceID)] 源调用了 abort")
-            return Int32.min // 桥接层约定的 trap 信号
+        case .envAbort, .stdCurrentDate, .stdParseDate:
+            // dispatch 已先行处理，这里只是满足 switch 穷举
+            return -1
         case .stdBufferLen:
             guard let data = descriptors.bufferData(arg(0)) else { return -1 }
             return Int32(data.count)
@@ -372,7 +469,180 @@ final class AidokuHostContext {
             }
             guard let text, !text.isEmpty else { return -5 }
             return descriptors.put(.buffer(Data(text.utf8)))
+        case .envSendPartialResult:
+            capturePartialResult(ptr: arg(0), memory: memory)
+            return 0
+        case .netSetTimeout:
+            guard let request = descriptors.request(arg(0)) else { return -1 }
+            let seconds = argDouble(1)
+            // 非有限/非正数是无效参数（-2）；上限 120 秒防源把
+            // WASM 线程长时间挂住，超过按上限钳制而不是报错。
+            guard seconds.isFinite, seconds > 0 else { return -2 }
+            request.timeout = min(seconds, 120)
+            return 0
+        case .netSendAll:
+            return netSendAll(ptr: arg(0), count: arg(1), memory: memory)
+        case .htmlParse:
+            return htmlParse(ptr: arg(0), length: arg(1),
+                             basePtr: arg(2), baseLength: arg(3),
+                             memory: memory, fragment: false)
+        case .htmlParseFragment:
+            return htmlParse(ptr: arg(0), length: arg(1),
+                             basePtr: arg(2), baseLength: arg(3),
+                             memory: memory, fragment: true)
+        case .htmlInnerHTML:
+            guard let element = firstElement(rid: arg(0)) else { return -1 }
+            // innerHTML 为空是合法结果，返回空缓冲而不是错误码
+            // （与 attr 空值同理；待探针实测确认）。
+            let inner = (try? element.html()) ?? ""
+            return descriptors.put(.buffer(Data(inner.utf8)))
+        case .htmlData:
+            guard let element = firstElement(rid: arg(0)) else { return -1 }
+            return descriptors.put(.buffer(Data(element.data().utf8)))
+        case .htmlHasClass:
+            guard let name = memory.readString(ptr: arg(1), length: arg(2))
+            else { return -2 }
+            guard let element = firstElement(rid: arg(0)) else { return -1 }
+            if name.isEmpty { return 0 }
+            return element.hasClass(name) ? 1 : 0
+        case .htmlSetText:
+            guard let text = memory.readString(ptr: arg(1), length: arg(2))
+            else { return -2 }
+            guard let element = firstElement(rid: arg(0)) else { return -1 }
+            do {
+                _ = try element.text(text)
+                return 0
+            } catch {
+                return -4
+            }
+        case .jsContextCreate, .jsContextEval, .jsWebViewCreate,
+             .jsWebViewLoad, .jsWebViewEval, .jsWebViewGetCookies:
+            // P4/P5 范围：明确错误码桩。源若在列表/搜索路径上
+            // 真调 js，会在这里拿到 -1 并走自己的错误分支，
+            // 日志里能一眼看出卡在 js 未实现。
+            AppLog.warn(.aidoku,
+                        "[\(sourceID)] js import 尚未实现（P4/P5）：\(id.name)")
+            return -1
         }
+    }
+
+    // MARK: P2 新增 import 的实现
+
+    /// env.send_partial_result：布局同返回值
+    /// [len i32 LE][cap i32 LE][postcard]，len 含 8 字节头；
+    /// 错误布局 [-1][cap][realLen][消息] 只记日志不留存。
+    /// 所有权归 guest：只拷贝，不调 free_result。
+    private func capturePartialResult(ptr: Int32, memory: GuestMemory) {
+        guard ptr > 0, let header = memory.read(ptr: ptr, length: 8)
+        else {
+            AppLog.warn(.aidoku,
+                        "[\(sourceID)] send_partial_result 指针无效")
+            return
+        }
+        let length = Int32(bitPattern: UInt32(header[0])
+            | UInt32(header[1]) << 8
+            | UInt32(header[2]) << 16
+            | UInt32(header[3]) << 24)
+        if length == -1 {
+            AppLog.warn(.aidoku,
+                        "[\(sourceID)] send_partial_result 回送的是错误布局，已忽略")
+            return
+        }
+        guard length > 8, length <= 16 * 1024 * 1024,
+              let data = memory.read(ptr: ptr + 8, length: length - 8)
+        else {
+            AppLog.warn(.aidoku,
+                        "[\(sourceID)] send_partial_result 长度异常（\(length)）")
+            return
+        }
+        lastPartialResult = data
+        AppLog.breadcrumb(.aidoku,
+                          "[\(sourceID)] send_partial_result 收到 \(data.count) 字节")
+    }
+
+    /// std.parse_date：8 个 i32 参数依次是
+    /// (字符串, 格式, locale, 时区) 的 (ptr,len)，locale/时区
+    /// 空串表示未指定。失败返回 -1（负数哨兵，待探针实测确认
+    /// 是 -1 还是 NaN）；成功返回 Unix 秒。
+    private func parseDate(args: [UInt64], memory: GuestMemory) -> Double {
+        func arg(_ index: Int) -> Int32 {
+            guard index < args.count else { return 0 }
+            return Int32(bitPattern: UInt32(truncatingIfNeeded: args[index]))
+        }
+        guard let string = memory.readString(ptr: arg(0), length: arg(1)),
+              let format = memory.readString(ptr: arg(2), length: arg(3)),
+              let locale = memory.readString(ptr: arg(4), length: arg(5)),
+              let timeZone = memory.readString(ptr: arg(6), length: arg(7))
+        else { return -1 }
+        return AidokuDateParser.parse(
+            string: string, format: format,
+            locale: locale, timeZone: timeZone) ?? -1
+    }
+
+    /// html.parse / parse_fragment：base_url 供 abs: 解析，可为空。
+    /// 片段以 body 元素为根（select/text/html 语义与整页一致）；
+    /// 解析失败 -5（与 net.html 一致），字符串无效 -2。
+    private func htmlParse(ptr: Int32, length: Int32,
+                           basePtr: Int32, baseLength: Int32,
+                           memory: GuestMemory,
+                           fragment: Bool) -> Int32 {
+        guard let html = memory.readString(ptr: ptr, length: length),
+              let base = memory.readString(ptr: basePtr,
+                                           length: baseLength)
+        else { return -2 }
+        do {
+            if fragment {
+                let document = try SwiftSoup.parseBodyFragment(html, base)
+                let root: Element = document.body() ?? document
+                return descriptors.put(.element(root, baseURL: base))
+            }
+            let document = try SwiftSoup.parse(html, base)
+            return descriptors.put(.element(document, baseURL: base))
+        } catch {
+            AppLog.warn(.aidoku, "[\(sourceID)] HTML 解析失败")
+            return -5
+        }
+    }
+
+    /// net.send_all：guest 内存里是 count 个 i32 rid。
+    /// 全部请求并发发出、逐个结果写回各自 rid；任一失败仍等
+    /// 其余完成，返回按数组顺序第一个错误码，全成功返回 0
+    /// （返回约定待探针实测）。count 上限 64 防滥用。
+    private func netSendAll(ptr: Int32, count: Int32,
+                            memory: GuestMemory) -> Int32 {
+        guard count >= 0, count <= 64 else { return -2 }
+        if count == 0 { return 0 }
+        guard let raw = memory.read(ptr: ptr, length: count * 4)
+        else { return -2 }
+        var requests: [AidokuHostRequest] = []
+        for index in 0..<Int(count) {
+            let offset = index * 4
+            let rid = Int32(bitPattern: UInt32(raw[offset])
+                | UInt32(raw[offset + 1]) << 8
+                | UInt32(raw[offset + 2]) << 16
+                | UInt32(raw[offset + 3]) << 24)
+            guard let request = descriptors.request(rid) else {
+                return -1
+            }
+            requests.append(request)
+        }
+        // 请求对象互不共享、session 线程安全，可以并发；
+        // descriptor 表只在上面（WASM 线程）读，不进并发区。
+        var codes = [Int32](repeating: 0, count: requests.count)
+        let lock = NSLock()
+        let group = DispatchGroup()
+        for (index, request) in requests.enumerated() {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let code = self.performSend(request)
+                lock.lock()
+                codes[index] = code
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+        return codes.first { $0 != 0 } ?? 0
     }
 
     private func firstElement(rid: Int32) -> Element? {
@@ -424,13 +694,23 @@ final class AidokuHostContext {
 
     private func netSend(rid: Int32) -> Int32 {
         guard let request = descriptors.request(rid) else { return -1 }
+        return performSend(request)
+    }
+
+    /// 单个请求的同步发送。net.send 在 WASM 线程调用，
+    /// net.send_all 在并发队列调用；只碰传入的请求对象与
+    /// 线程安全的 session/AppLog，不碰 descriptor 表。
+    private func performSend(_ request: AidokuHostRequest) -> Int32 {
         guard let urlString = request.url,
               let url = URL(string: urlString) else { return -9 }
 
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = request.method
         urlRequest.httpBody = request.body
-        urlRequest.timeoutInterval = 30
+        // set_timeout 设过就用源给的值（已钳制到 120 秒内），
+        // 没设沿用 MVP 的 30 秒。
+        let timeout = request.timeout ?? 30
+        urlRequest.timeoutInterval = timeout
         for (key, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: key)
         }
@@ -455,7 +735,7 @@ final class AidokuHostContext {
         AppLog.breadcrumb(.aidoku,
                           "[\(sourceID)] net.send \(AppLog.redactURL(url))")
         task.resume()
-        if semaphore.wait(timeout: .now() + 35) == .timedOut {
+        if semaphore.wait(timeout: .now() + timeout + 5) == .timedOut {
             task.cancel()
             AppLog.warn(.aidoku,
                         "[\(sourceID)] 请求超时 \(AppLog.redactURL(url))")
@@ -514,24 +794,103 @@ final class AidokuHostContext {
     }
 }
 
+/// std.parse_date 的纯逻辑（可单测）。
+/// 格式是 Swift DateFormatter 格式串。locale 空串用 en_US_POSIX
+/// （固定格式解析不随设备语言漂移），时区空串用设备时区；
+/// 时区接受 IANA 标识、UTC/GMT、±HH:mm / ±HHmm 偏移。
+/// 任一环节对不上返回 nil，调用方转成 -1 哨兵。
+enum AidokuDateParser {
+    static func parse(string: String, format: String,
+                      locale: String, timeZone: String) -> Double? {
+        let trimmed = string.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !format.isEmpty else { return nil }
+        let formatter = DateFormatter()
+        formatter.dateFormat = format
+        formatter.locale = locale.isEmpty
+            ? Locale(identifier: "en_US_POSIX")
+            : Locale(identifier: locale)
+        if timeZone.isEmpty {
+            formatter.timeZone = TimeZone.current
+        } else if let zone = resolveTimeZone(timeZone) {
+            formatter.timeZone = zone
+        } else {
+            return nil
+        }
+        formatter.isLenient = false
+        guard let date = formatter.date(from: trimmed) else { return nil }
+        return date.timeIntervalSince1970
+    }
+
+    static func resolveTimeZone(_ value: String) -> TimeZone? {
+        let trimmed = value.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if trimmed == "UTC" || trimmed == "GMT" {
+            return TimeZone(secondsFromGMT: 0)
+        }
+        if let zone = TimeZone(identifier: trimmed) {
+            return zone
+        }
+        // ±HH:mm / ±HHmm / ±HH
+        var body = trimmed
+        var sign = 1
+        if body.hasPrefix("+") {
+            body.removeFirst()
+        } else if body.hasPrefix("-") {
+            sign = -1
+            body.removeFirst()
+        } else {
+            return nil
+        }
+        let parts = body.split(separator: ":")
+        let hours: Int?
+        let minutes: Int
+        if parts.count == 2 {
+            hours = Int(parts[0])
+            minutes = Int(parts[1]) ?? -1
+        } else if body.count == 4 {
+            hours = Int(body.prefix(2))
+            minutes = Int(body.suffix(2)) ?? -1
+        } else if body.count <= 2 {
+            hours = Int(body)
+            minutes = 0
+        } else {
+            return nil
+        }
+        guard let hours, (0...14).contains(hours),
+              (0...59).contains(minutes) else { return nil }
+        return TimeZone(secondsFromGMT: sign * (hours * 3600 + minutes * 60))
+    }
+}
+
 /// C 桥接层的 dispatch 回调入口。host 是 AidokuHostContext 的
 /// Unmanaged 指针（runner 持有强引用，runtime 存活期间有效）。
 func aidokuHostDispatch(host: UnsafeMutableRawPointer?,
                         importID: Int32,
-                        args: UnsafePointer<Int32>?,
+                        args: UnsafePointer<UInt64>?,
                         argc: Int32,
                         mem: UnsafeMutableRawPointer?,
-                        memSize: UInt32) -> Int32 {
+                        memSize: UInt32,
+                        outResult: UnsafeMutablePointer<UInt64>?) -> Int32 {
     guard let host, let mem else { return -1 }
     let context = Unmanaged<AidokuHostContext>
         .fromOpaque(host).takeUnretainedValue()
-    var argList: [Int32] = []
+    var argList: [UInt64] = []
     if let args, argc > 0 {
         for index in 0..<Int(argc) {
             argList.append(args[index])
         }
     }
     let memory = GuestMemory(base: mem, size: Int(memSize))
-    return context.dispatch(importID: importID, args: argList,
-                            memory: memory)
+    switch context.dispatch(importID: importID, args: argList,
+                            memory: memory) {
+    case .trap:
+        return Int32.min // 桥接层约定的 trap 信号
+    case .int32(let value):
+        outResult?.pointee = UInt64(UInt32(bitPattern: value))
+        return 0
+    case .double(let value):
+        outResult?.pointee = value.bitPattern
+        return 0
+    }
 }
