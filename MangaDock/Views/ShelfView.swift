@@ -344,7 +344,7 @@ private struct AidokuShelfTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AsyncCoverView(runner: runner, cover: entry.cover)
+            AsyncCoverView(runner: runner, cover: entry.cover, title: entry.title)
             Text(entry.title)
                 .font(.caption)
                 .lineLimit(2)

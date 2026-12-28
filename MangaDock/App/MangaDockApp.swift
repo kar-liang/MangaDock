@@ -39,9 +39,14 @@ struct RootView: View {
 
     @ObservedObject private var absAccounts = ABSAccountStore.shared
 
-    /// 漫画或听书任一配好就进主界面（只用 ABS 的用户不该卡在首次引导）。
+    @AppStorage("mangadock.firstrun.skipped") private var firstrunSkipped = false
+    @ObservedObject private var aidokuStore = AidokuSourceStore.shared
+
+    /// 漫画、听书任一配好，或跳过引导用图源，就进主界面
+    /// （只用 ABS / 只用图源的用户不该卡在首次引导）。
     private var isConfigured: Bool {
-        store.isConfigured || absAccounts.isConfigured
+        store.isConfigured || absAccounts.isConfigured || firstrunSkipped
+            || !aidokuStore.installed.isEmpty || !aidokuStore.shelf.isEmpty
     }
 
     var body: some View {

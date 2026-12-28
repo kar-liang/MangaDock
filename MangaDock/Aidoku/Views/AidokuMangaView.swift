@@ -16,6 +16,15 @@ struct AidokuMangaView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var didLoad = false
+    // Bangumi 元数据：与 WebDAV 详情页同一套（卡片+角色+手动关联）
+    @State private var bangumi: BangumiSubject?
+    @State private var bangumiCharacters: [BangumiCharacter] = []
+    @State private var bangumiLoading = false
+    @State private var bangumiTried = false
+    @State private var showBangumiPicker = false
+
+    /// Bangumi 关联键：借用 WebDAV 的 seriesURL 槽位，图源用伪 URL 区分。
+    private var bangumiKey: String { "aidoku://\(source.id)/\(manga.key)" }
     /// false = 源顺序展示（Aidoku 源惯例是最新话在前），
     /// true = 反过来正序。只影响列表展示，阅读顺序不受影响。
     @State private var sortAscending = false
@@ -57,13 +66,16 @@ struct AidokuMangaView: View {
         List {
             headerSection
             actionSection
-            if let description = manga.description, !description.isEmpty {
+            if let description = manga.description, !description.isEmpty,
+               bangumi == nil {
                 Section("简介") {
                     Text(description)
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             }
+            bangumiSection
+            charactersSection
             chaptersSection
         }
         .navigationTitle(manga.title)
@@ -74,6 +86,20 @@ struct AidokuMangaView: View {
             guard !didLoad else { return }
             didLoad = true
             await load()
+        }
+        .task { await loadBangumi() }
+        .sheet(isPresented: $showBangumiPicker) {
+            BangumiLinkView(seriesName: manga.title) { picked in
+                BangumiClient.shared.link(seriesURL: bangumiKey,
+                                          subjectID: picked.id)
+                bangumi = picked
+                bangumiTried = true
+                bangumiCharacters = []
+                Task {
+                    bangumiCharacters = await BangumiClient.shared
+                        .characters(subjectID: picked.id)
+                }
+            }
         }
         .fullScreenCover(item: $readerTarget) { target in
             if let runner {
@@ -107,7 +133,7 @@ struct AidokuMangaView: View {
     private var headerSection: some View {
         Section {
             HStack(alignment: .top, spacing: 14) {
-                AsyncCoverView(runner: runner, cover: manga.cover)
+                AsyncCoverView(runner: runner, cover: manga.cover, title: manga.title)
                     .frame(width: 110)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(manga.title)
@@ -221,6 +247,87 @@ struct AidokuMangaView: View {
             .contentShape(Rectangle())
     }
 
+    /// 章节列表上方的 Bangumi 卡片，与 WebDAV 详情页同一套。
+    /// 匹配不到就降级成手动关联入口，不挡阅读。
+    @ViewBuilder
+    private var bangumiSection: some View {
+        if let bangumi {
+            Section {
+                BangumiCard(subject: bangumi)
+            } footer: {
+                HStack {
+                    Text("元数据来自 Bangumi")
+                    Spacer()
+                    Button("更换") { showBangumiPicker = true }
+                        .font(.footnote)
+                }
+            }
+        } else if bangumiLoading {
+            Section {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在匹配 Bangumi…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+        } else if bangumiTried && BangumiClient.shared.isEnabled {
+            Section {
+                Button {
+                    showBangumiPicker = true
+                } label: {
+                    Label("关联 Bangumi 条目", systemImage: "link")
+                }
+            } footer: {
+                Text("没自动对上这本书。可以手动搜一下，不关联也不影响阅读。")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var charactersSection: some View {
+        if !bangumiCharacters.isEmpty {
+            Section {
+                BangumiCharactersRow(characters: bangumiCharacters)
+                    .listRowInsets(EdgeInsets())
+            } header: {
+                Text("角色（\(bangumiCharacters.count)）")
+            }
+        }
+    }
+
+    private func loadBangumi() async {
+        guard BangumiClient.shared.isEnabled, !bangumiTried else { return }
+        if let cached = BangumiClient.shared
+            .cachedSubject(forSeriesURL: bangumiKey) {
+            bangumi = cached
+            bangumiTried = true
+            if let chars = BangumiClient.shared
+                .cachedCharacters(subjectID: cached.id) {
+                bangumiCharacters = chars
+            } else {
+                Task {
+                    bangumiCharacters = await BangumiClient.shared
+                        .characters(subjectID: cached.id)
+                }
+            }
+            return
+        }
+        if BangumiClient.shared.shouldSkipForNow() {
+            bangumiTried = true
+            return
+        }
+        bangumiLoading = true
+        bangumi = await BangumiClient.shared.subject(
+            forSeriesNamed: manga.title, seriesURL: bangumiKey)
+        bangumiLoading = false
+        bangumiTried = true
+        if let subject = bangumi {
+            bangumiCharacters = await BangumiClient.shared
+                .characters(subjectID: subject.id)
+        }
+    }
+
     // MARK: - 章节列表
 
     private var chaptersSection: some View {
@@ -330,6 +437,11 @@ struct AidokuMangaView: View {
     @MainActor
     private func load() async {
         guard let runner = resolveRunner() else { return }
+        // 先渲染缓存的详情+章节，后台再刷新，网络差也不白屏
+        if (manga.chapters ?? []).isEmpty,
+           let cached = runner.cachedManga(key: manga.key) {
+            manga = merged(initial: manga, updated: cached)
+        }
         isLoading = true
         errorMessage = nil
         do {
@@ -338,7 +450,10 @@ struct AidokuMangaView: View {
                                                        needsChapters: true)
             manga = merged(initial: manga, updated: updated)
         } catch {
-            errorMessage = error.localizedDescription
+            // 有缓存章节时刷新失败不报错，继续看缓存
+            if (manga.chapters ?? []).isEmpty {
+                errorMessage = error.localizedDescription
+            }
         }
         isLoading = false
     }
@@ -396,423 +511,3 @@ private struct AidokuReaderTarget: Identifiable {
     var id: Int { index }
 }
 
-// MARK: - 阅读页
-
-/// 纵向滚动条漫式阅读页：逐页经 runner.fetchImage 加载
-/// （源的 get_image_request 改写在 runner 内部完成）。
-///
-/// chapters 传入的是阅读顺序（最早→最新），上一章/下一章
-/// 就是下标 -1/+1，切换时重新拉 pageList。
-struct AidokuReaderView: View {
-    let source: InstalledAidokuSource
-    let manga: AidokuManga
-    let chapters: [AidokuChapter]
-    let startIndex: Int
-    let startPage: Int
-    let runner: AidokuSourceRunner
-
-    @Environment(\.dismiss) private var dismiss
-    // 不用 @ObservedObject：recordProgress 会发布 shelf 变化，
-    // 观察它会让阅读页每翻一页就整页重渲染
-    private let store = AidokuSourceStore.shared
-
-    @State private var currentIndex: Int
-    @State private var pages: [AidokuPage] = []
-    @State private var currentPage: Int
-    @State private var isLoading = false
-    @State private var errorMessage: String?
-    @State private var showBars = true
-    @State private var didInitialLoad = false
-    /// 续读恢复滚动位置完成前不记录进度 —— 否则首屏几页的
-    /// onAppear 会先把进度写回第 0 页，恢复动作反而把进度弄丢
-    @State private var didRestoreScroll: Bool
-    /// 章节切换代次：快速连点上一章/下一章时旧请求回来要丢弃
-    @State private var loadToken = 0
-
-    init(source: InstalledAidokuSource, manga: AidokuManga,
-         chapters: [AidokuChapter], startIndex: Int, startPage: Int,
-         runner: AidokuSourceRunner) {
-        self.source = source
-        self.manga = manga
-        self.chapters = chapters
-        self.startIndex = startIndex
-        self.startPage = startPage
-        self.runner = runner
-        _currentIndex = State(initialValue: min(max(startIndex, 0),
-                                                max(chapters.count - 1, 0)))
-        _currentPage = State(initialValue: max(startPage, 0))
-        _didRestoreScroll = State(initialValue: startPage <= 0)
-    }
-
-    private var currentChapter: AidokuChapter? {
-        chapters.indices.contains(currentIndex) ? chapters[currentIndex] : nil
-    }
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            content
-
-            if showBars {
-                VStack(spacing: 0) {
-                    topBar
-                    Spacer()
-                    if !pages.isEmpty {
-                        bottomBar
-                    }
-                }
-                .transition(.opacity)
-            }
-        }
-        .preferredColorScheme(.dark)
-        .task {
-            guard !didInitialLoad else { return }
-            didInitialLoad = true
-            await loadChapter(index: currentIndex, startPage: startPage)
-        }
-    }
-
-    // MARK: - 内容
-
-    @ViewBuilder
-    private var content: some View {
-        if isLoading && pages.isEmpty {
-            VStack(spacing: 12) {
-                ProgressView()
-                    .tint(.white)
-                Text("正在加载页面…")
-                    .font(.footnote)
-                    .foregroundColor(.white.opacity(0.75))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let errorMessage, pages.isEmpty {
-            VStack(spacing: 14) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.largeTitle)
-                    .foregroundColor(.orange)
-                Text(errorMessage)
-                    .font(.footnote)
-                    .foregroundColor(.white.opacity(0.75))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-                Button("重试") {
-                    Task { await loadChapter(index: currentIndex, startPage: 0) }
-                }
-                .buttonStyle(.borderedProminent)
-                .frame(minHeight: 44)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if pages.isEmpty {
-            VStack(spacing: 14) {
-                Text("这一章没有页面。")
-                    .font(.footnote)
-                    .foregroundColor(.white.opacity(0.75))
-                Button("重试") {
-                    Task { await loadChapter(index: currentIndex, startPage: 0) }
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-                .frame(minHeight: 44)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            pageScrollView
-        }
-    }
-
-    private var pageScrollView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                // 条漫切片无缝拼接，不要留缝隙
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(pages.enumerated()), id: \.offset) { index, page in
-                        pageView(page)
-                            .id(index)
-                            .frame(maxWidth: .infinity)
-                            .onAppear {
-                                pageAppeared(index)
-                            }
-                    }
-                    chapterFooter
-                }
-            }
-            // 章节切换换一个 ScrollView 身份，滚动位置自然回顶；
-            // 续读再由 onAppear 跳到上次的页
-            .id(currentIndex)
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    showBars.toggle()
-                }
-            }
-            .onAppear {
-                if !didRestoreScroll {
-                    proxy.scrollTo(currentPage, anchor: .top)
-                    didRestoreScroll = true
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func pageView(_ page: AidokuPage) -> some View {
-        switch page.content {
-        case .url(let urlString, let context):
-            AidokuPageImageView(runner: runner,
-                                urlString: urlString,
-                                context: context)
-        case .text(let text):
-            Text(text)
-                .font(.body)
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .background(Color.white.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-        case .image:
-            unsupportedPage(text: "这一页是图源内嵌图片，暂不支持显示。")
-        case .zip:
-            unsupportedPage(text: "这一页在 zip 包里，暂不支持显示。")
-        }
-    }
-
-    private func unsupportedPage(text: String) -> some View {
-        VStack(spacing: 8) {
-            Image(systemName: "photo.badge.exclamationmark")
-                .font(.title3)
-            Text(text)
-                .font(.caption)
-                .multilineTextAlignment(.center)
-        }
-        .foregroundColor(.white.opacity(0.5))
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
-        .padding(.horizontal, 32)
-    }
-
-    /// 章末的下一章入口：读完顺手就能接着看，不用先唤出底栏。
-    @ViewBuilder
-    private var chapterFooter: some View {
-        if currentIndex + 1 < chapters.count {
-            Button {
-                switchChapter(to: currentIndex + 1)
-            } label: {
-                Label("下一章：\(chapters[currentIndex + 1].displayTitle)",
-                      systemImage: "arrow.right.circle")
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.bordered)
-            .tint(.white)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 20)
-        } else {
-            Text("已经是最后一章了")
-                .font(.footnote)
-                .foregroundColor(.white.opacity(0.5))
-                .frame(maxWidth: .infinity, minHeight: 52)
-                .padding(.vertical, 20)
-        }
-    }
-
-    // MARK: - 顶栏 / 底栏
-
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("关闭阅读页")
-
-            Text(currentChapter?.displayTitle ?? manga.title)
-                .font(.footnote.weight(.medium))
-                .foregroundColor(.white)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-
-            if !pages.isEmpty {
-                Text("\(currentPage + 1)/\(pages.count)")
-                    .font(.footnote)
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.85))
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            LinearGradient(colors: [Color.black.opacity(0.75), Color.clear],
-                           startPoint: .top, endPoint: .bottom)
-        )
-    }
-
-    private var bottomBar: some View {
-        HStack(spacing: 12) {
-            chapterSwitchButton(title: "上一章",
-                                systemImage: "chevron.left",
-                                targetIndex: currentIndex - 1)
-            Spacer()
-            chapterSwitchButton(title: "下一章",
-                                systemImage: "chevron.right",
-                                targetIndex: currentIndex + 1)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        // 复用阅读器悬浮工具条的玻璃面板，和其他阅读页一致
-        .glassPanel(cornerRadius: 16)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
-    }
-
-    private func chapterSwitchButton(title: String, systemImage: String,
-                                     targetIndex: Int) -> some View {
-        let enabled = chapters.indices.contains(targetIndex) && !isLoading
-        return Button {
-            switchChapter(to: targetIndex)
-        } label: {
-            Label(title, systemImage: systemImage)
-                .font(.footnote.weight(.medium))
-                .foregroundColor(.white)
-                .frame(minWidth: 96, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.35)
-    }
-
-    // MARK: - 加载 / 进度
-
-    private func switchChapter(to index: Int) {
-        guard chapters.indices.contains(index), index != currentIndex else { return }
-        // 切章从第一页看起，进度恢复只用于进阅读页那一次
-        didRestoreScroll = true
-        Task { await loadChapter(index: index, startPage: 0) }
-    }
-
-    @MainActor
-    private func loadChapter(index: Int, startPage: Int) async {
-        guard chapters.indices.contains(index) else {
-            errorMessage = "章节不存在。"
-            return
-        }
-        loadToken += 1
-        let token = loadToken
-        currentIndex = index
-        currentPage = max(startPage, 0)
-        isLoading = true
-        errorMessage = nil
-        pages = []
-        do {
-            let fetched = try await runner.pageList(manga: manga,
-                                                    chapter: chapters[index])
-            guard token == loadToken else { return }
-            pages = fetched
-            if currentPage >= fetched.count {
-                currentPage = max(fetched.count - 1, 0)
-            }
-        } catch {
-            guard token == loadToken else { return }
-            errorMessage = error.localizedDescription
-        }
-        if token == loadToken {
-            isLoading = false
-        }
-    }
-
-    private func pageAppeared(_ index: Int) {
-        // 续读恢复滚动前先不记，免得把已存进度冲掉（见 didRestoreScroll）
-        guard didRestoreScroll, let chapter = currentChapter else { return }
-        currentPage = index
-        // store 内部节流写盘，这里只管报当前可见页
-        store.recordProgress(sourceID: source.id,
-                             manga: manga,
-                             chapter: chapter,
-                             page: index)
-    }
-}
-
-// MARK: - 阅读页单页图
-
-/// 一页漫画图：先按 0.7 估算比例占位（避免滚动时高度乱跳），
-/// 加载后换成图片真实比例。经 runner.fetchImage 下载，
-/// 源的 get_image_request 改写和 context 都在 runner 里处理。
-private struct AidokuPageImageView: View {
-    let runner: AidokuSourceRunner
-    let urlString: String
-    let context: [String: String]?
-
-    @State private var image: UIImage?
-    @State private var failed = false
-    @State private var aspect: CGFloat?
-    /// 失败点按重试：计数进 task id，变了就重新加载
-    @State private var retryCount = 0
-
-    var body: some View {
-        ZStack {
-            Color.black
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-            } else if failed {
-                Button {
-                    retryCount += 1
-                } label: {
-                    VStack(spacing: 8) {
-                        Image(systemName: "photo.badge.exclamationmark")
-                            .font(.title3)
-                        Text("这张图加载失败，点按重试")
-                            .font(.caption2)
-                    }
-                    .foregroundColor(.white.opacity(0.55))
-                    .frame(maxWidth: .infinity, minHeight: 160)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } else {
-                ProgressView()
-                    .tint(.white.opacity(0.7))
-            }
-        }
-        .aspectRatio(aspect ?? 0.7, contentMode: .fit)
-        .frame(maxWidth: .infinity)
-        .clipped()
-        // url 变了（切章后 cell 复用）或点按重试都重新加载
-        .task(id: "\(urlString)#\(retryCount)") {
-            await load()
-        }
-    }
-
-    private func load() async {
-        image = nil
-        failed = false
-        aspect = nil
-        do {
-            let data = try await runner.fetchImage(urlString: urlString,
-                                                   context: context)
-            guard !Task.isCancelled else { return }
-            if let decoded = UIImage(data: data) {
-                image = decoded
-                if decoded.size.height > 0 {
-                    aspect = decoded.size.width / decoded.size.height
-                }
-            } else {
-                failed = true
-            }
-        } catch {
-            if !Task.isCancelled {
-                failed = true
-            }
-        }
-    }
-}

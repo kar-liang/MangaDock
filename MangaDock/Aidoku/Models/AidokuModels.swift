@@ -6,7 +6,7 @@ import Foundation
 // 因为 Postcard 是按字段顺序编码的无模式格式，顺序错了就全错。
 // 只保留宿主用得到的字段，但编解码时必须把每个字段都过一遍。
 
-struct AidokuManga: Identifiable, Hashable {
+struct AidokuManga: Identifiable, Hashable, Codable {
     var key: String
     var title: String
     var cover: String?
@@ -62,7 +62,7 @@ struct AidokuManga: Identifiable, Hashable {
     }
 }
 
-struct AidokuChapter: Identifiable, Hashable {
+struct AidokuChapter: Identifiable, Hashable, Codable {
     var key: String
     var title: String?
     var chapterNumber: Float?
@@ -88,7 +88,7 @@ struct AidokuChapter: Identifiable, Hashable {
     }
 }
 
-enum AidokuPageContent: Hashable {
+enum AidokuPageContent: Hashable, Codable {
     /// 图片 URL + 可选上下文（传给 get_image_request）
     case url(String, [String: String]?)
     case text(String)
@@ -98,7 +98,7 @@ enum AidokuPageContent: Hashable {
     case zip(String, String)
 }
 
-struct AidokuPage: Hashable {
+struct AidokuPage: Hashable, Codable {
     var content: AidokuPageContent
     var thumbnail: String?
     var hasDescription: Bool = false

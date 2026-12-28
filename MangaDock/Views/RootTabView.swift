@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum RootTab: Hashable {
-    case shelf, listen, files, sources, settings
+    case shelf, listen, files, settings
 }
 
 /// 底栏用系统 `TabView` —— 液态玻璃、长按气泡、滑动过渡、推页隐藏全由系统负责。
@@ -18,12 +18,18 @@ struct RootTabView: View {
     @AppStorage("mangadock.tab.shelf") private var showShelf = true
     @AppStorage("mangadock.tab.files") private var showFiles = true
     @AppStorage("mangadock.tab.listen") private var showListen = true
-    @AppStorage("mangadock.tab.sources") private var showSources = true
     @ObservedObject private var absAccounts = ABSAccountStore.shared
     @Environment(ListenPlayerEngine.self) private var listenEngine
 
     /// Explicit selection, so the tab bar stays put across rebuilds.
-    @State private var selection: RootTab = .shelf
+    /// 首次引导点「图源漫画」进来时直达资源库（图源已并入资源库）（一次性标记，读后清掉）。
+    @State private var selection: RootTab = {
+        if UserDefaults.standard.bool(forKey: "mangadock.openSourcesOnLaunch") {
+            UserDefaults.standard.set(false, forKey: "mangadock.openSourcesOnLaunch")
+            return .files
+        }
+        return .shelf
+    }()
     @State private var showPlayer = false
     @Namespace private var playerNamespace
 
@@ -39,7 +45,6 @@ struct RootTabView: View {
         if showShelf { tabs.append(.shelf) }
         if listenVisible { tabs.append(.listen) }
         if showFiles { tabs.append(.files) }
-        if showSources { tabs.append(.sources) }
         tabs.append(.settings)
         return tabs
     }
@@ -65,11 +70,6 @@ struct RootTabView: View {
                                         ? { selection = .listen } : nil)
                 }
             }
-            if showSources {
-                Tab("图源", systemImage: "globe", value: RootTab.sources) {
-                    AidokuHomeView()
-                }
-            }
             Tab("设置", systemImage: "gearshape.fill", value: RootTab.settings) {
                 NavigationStack {
                     SettingsHomeView()
@@ -91,7 +91,6 @@ struct RootTabView: View {
         .onChange(of: showShelf) { _ in ensureSelectionVisible() }
         .onChange(of: showFiles) { _ in ensureSelectionVisible() }
         .onChange(of: listenVisible) { _ in ensureSelectionVisible() }
-        .onChange(of: showSources) { _ in ensureSelectionVisible() }
         .onAppear {
             ensureSelectionVisible()
             listenEngine.restoreLastSession()

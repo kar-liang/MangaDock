@@ -20,21 +20,89 @@ struct AidokuCatalogView: View {
     /// 正在安装的源 id。只允许同时装一个（见 install 注释），
     /// 用集合是为了一行显示转圈、其余行禁用时判断方便。
     @State private var installingIDs: Set<String> = []
+    /// 语言筛选：默认只看中文源（Yuan 定），选择持久化。
+    /// "all" = 全部，其余按语言代码前缀匹配（zh 含 zh-Hans/zh-Hant）。
+    @AppStorage("mangadock.aidoku.catalogLanguage")
+    private var languageFilter = "zh"
     @State private var alertText: String?
     @State private var showAlert = false
 
     private var filteredEntries: [AidokuIndexEntry] {
+        var result = entries
+        if languageFilter != "all" {
+            result = result.filter { entry in
+                (entry.languages ?? []).contains {
+                    $0.lowercased().hasPrefix(languageFilter)
+                }
+            }
+        }
         let keyword = query.trimmingCharacters(in: .whitespaces)
-        guard !keyword.isEmpty else { return entries }
-        return entries.filter {
+        guard !keyword.isEmpty else { return result }
+        return result.filter {
             $0.name.localizedCaseInsensitiveContains(keyword)
                 || $0.id.localizedCaseInsensitiveContains(keyword)
+        }
+    }
+
+    /// 筛选芯片：全部 + 列表里实际有的主要语言（带计数）。
+    private var languageChips: [(code: String, label: String)] {
+        let known: [(String, String)] = [
+            ("zh", "中文"), ("en", "英文"), ("ja", "日文"),
+            ("ko", "韩文"), ("multi", "多语言"),
+        ]
+        var chips: [(String, String)] = [("all", "全部 \(entries.count)")]
+        for (code, label) in known {
+            let count = entries.filter { entry in
+                (entry.languages ?? []).contains {
+                    $0.lowercased().hasPrefix(code)
+                }
+            }.count
+            if count > 0 {
+                chips.append((code, "\(label) \(count)"))
+            }
+        }
+        return chips
+    }
+
+    private var languageFilterSection: some View {
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(languageChips, id: \.code) { chip in
+                        Button {
+                            languageFilter = chip.code
+                        } label: {
+                            Text(chip.label)
+                                .font(.subheadline.weight(
+                                    languageFilter == chip.code
+                                        ? .semibold : .regular))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(
+                                    languageFilter == chip.code
+                                        ? Color.accentColor.opacity(0.18)
+                                        : Color(.tertiarySystemFill),
+                                    in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .listRowInsets(EdgeInsets(top: 4, leading: 16,
+                                      bottom: 4, trailing: 16))
+        } header: {
+            Text("语言")
         }
     }
 
     var body: some View {
         List {
             listURLSection
+            if !entries.isEmpty {
+                languageFilterSection
+            }
             entriesSection
         }
         .navigationTitle("添加图源")

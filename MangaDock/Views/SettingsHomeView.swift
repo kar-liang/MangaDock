@@ -110,7 +110,6 @@ struct ReadingSettingsView: View {
     @AppStorage("mangadock.tab.shelf") private var showShelfTab = true
     @AppStorage("mangadock.tab.listen") private var showListenTab = true
     @AppStorage("mangadock.tab.files") private var showFilesTab = true
-    @AppStorage("mangadock.tab.sources") private var showSourcesTab = true
     @AppStorage("mangadock.bangumi.enabled") private var bangumiEnabled = true
     @AppStorage("mangadock.bangumi.base") private var bangumiBase = ""
 
@@ -213,7 +212,6 @@ struct ReadingSettingsView: View {
                 Toggle("书架", isOn: $showShelfTab)
                 Toggle("听书", isOn: $showListenTab)
                 Toggle("资源库", isOn: $showFilesTab)
-                Toggle("图源", isOn: $showSourcesTab)
             } header: {
                 Text("底栏标签")
             } footer: {

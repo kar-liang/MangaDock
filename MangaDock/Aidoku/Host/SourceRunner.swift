@@ -26,7 +26,8 @@ final class AidokuSourceRunner {
     private var wasmByteCount = 0
     private var loadError: Error?
 
-    private let imageCache = NSCache<NSString, NSData>()
+    /// 图片缓存全局共享（内存+磁盘），不随 runner 重建丢失。
+    private let imageCache = AidokuImageCache.shared
 
     init(source: InstalledAidokuSource) {
         self.sourceID = source.id
@@ -35,8 +36,6 @@ final class AidokuSourceRunner {
         self.baseURLString = source.baseURLString
         self.context = AidokuHostContext(sourceID: source.id)
         self.executor = AidokuWasmExecutor(name: "mangadock.aidoku.\(source.id)")
-        imageCache.countLimit = 64
-        imageCache.totalCostLimit = 80 * 1024 * 1024
     }
 
     deinit {
@@ -51,8 +50,41 @@ final class AidokuSourceRunner {
 
     // MARK: - 对外 async 接口
 
+    private struct SearchCache: Codable {
+        var entries: [AidokuManga]
+        var hasNextPage: Bool
+    }
+
     func search(query: String?, page: Int,
-                filters: [AidokuFilterValue]) async throws
+                filters: [AidokuFilterValue],
+                forceRefresh: Bool = false) async throws
+        -> (entries: [AidokuManga], hasNextPage: Bool) {
+        let cacheKey = "search|\(sourceID)|\(query ?? "")|\(page)|"
+            + filters.map { String(describing: $0) }.joined(separator: ",")
+        if !forceRefresh,
+           let cached = AidokuDataCache.shared.read(
+               SearchCache.self, key: cacheKey, maxAge: 600) {
+            return (cached.entries, cached.hasNextPage)
+        }
+        do {
+            let result = try await searchUncached(
+                query: query, page: page, filters: filters)
+            AidokuDataCache.shared.write(
+                SearchCache(entries: result.entries,
+                            hasNextPage: result.hasNextPage),
+                key: cacheKey)
+            return result
+        } catch {
+            if let stale = AidokuDataCache.shared.readStale(
+                SearchCache.self, key: cacheKey) {
+                return (stale.entries, stale.hasNextPage)
+            }
+            throw error
+        }
+    }
+
+    private func searchUncached(query: String?, page: Int,
+                                filters: [AidokuFilterValue]) async throws
         -> (entries: [AidokuManga], hasNextPage: Bool) {
         try await run { runner in
             // query 是裸字符串缓冲（空串 = 无查询，源内 read_string
@@ -82,8 +114,27 @@ final class AidokuSourceRunner {
         }
     }
 
+    /// 详情+章节缓存（不看时效）：详情页先渲染它，再后台刷新。
+    func cachedManga(key: String) -> AidokuManga? {
+        AidokuDataCache.shared.readStale(
+            AidokuManga.self, key: "manga|\(sourceID)|\(key)")
+    }
+
     func mangaUpdate(_ manga: AidokuManga, needsDetails: Bool,
                      needsChapters: Bool) async throws -> AidokuManga {
+        let updated = try await mangaUpdateUncached(
+            manga, needsDetails: needsDetails, needsChapters: needsChapters)
+        if needsChapters {
+            AidokuDataCache.shared.write(
+                updated, key: "manga|\(sourceID)|\(manga.key)")
+        }
+        return updated
+    }
+
+    private func mangaUpdateUncached(_ manga: AidokuManga,
+                                     needsDetails: Bool,
+                                     needsChapters: Bool) async throws
+        -> AidokuManga {
         try await run { runner in
             let rid = runner.context.descriptors.put(
                 .buffer(manga.postcardEncoded()))
@@ -99,6 +150,28 @@ final class AidokuSourceRunner {
 
     func pageList(manga: AidokuManga,
                   chapter: AidokuChapter) async throws -> [AidokuPage] {
+        let cacheKey = "pages|\(sourceID)|\(manga.key)|\(chapter.key)"
+        if let cached = AidokuDataCache.shared.read(
+            [AidokuPage].self, key: cacheKey, maxAge: 24 * 3600) {
+            return cached
+        }
+        do {
+            let pages = try await pageListUncached(
+                manga: manga, chapter: chapter)
+            AidokuDataCache.shared.write(pages, key: cacheKey)
+            return pages
+        } catch {
+            if let stale = AidokuDataCache.shared.readStale(
+                [AidokuPage].self, key: cacheKey) {
+                return stale
+            }
+            throw error
+        }
+    }
+
+    private func pageListUncached(manga: AidokuManga,
+                                  chapter: AidokuChapter) async throws
+        -> [AidokuPage] {
         try await run { runner in
             var mangaNoChapters = manga
             mangaNoChapters.chapters = nil
@@ -129,23 +202,22 @@ final class AidokuSourceRunner {
     /// 源没实现这个导出时退回直连（带站点 Referer）。
     func fetchImage(urlString: String,
                     context pageContext: [String: String]?) async throws -> Data {
-        let cacheKey = (urlString + "|" + (pageContext?.description ?? "")) as NSString
-        if let hit = imageCache.object(forKey: cacheKey) {
-            return hit as Data
+        let cacheKey = urlString + "|" + (pageContext?.description ?? "")
+        if let hit = imageCache.data(forKey: cacheKey) {
+            return hit
         }
         let request = try await imageRequest(
             urlString: urlString, context: pageContext)
         let data = try await context.fetchData(request)
-        imageCache.setObject(data as NSData, forKey: cacheKey,
-                             cost: data.count)
+        imageCache.store(data, forKey: cacheKey)
         return data
     }
 
     /// 封面等不需要源改写的图片。
     func fetchCover(urlString: String) async throws -> Data {
-        let cacheKey = ("cover|" + urlString) as NSString
-        if let hit = imageCache.object(forKey: cacheKey) {
-            return hit as Data
+        let cacheKey = "cover|" + urlString
+        if let hit = imageCache.data(forKey: cacheKey) {
+            return hit
         }
         guard let url = URL(string: urlString) else {
             throw AidokuError.network("图片地址无效")
@@ -156,8 +228,7 @@ final class AidokuSourceRunner {
             request.setValue(baseURLString, forHTTPHeaderField: "Referer")
         }
         let data = try await context.fetchData(request)
-        imageCache.setObject(data as NSData, forKey: cacheKey,
-                             cost: data.count)
+        imageCache.store(data, forKey: cacheKey)
         return data
     }
 

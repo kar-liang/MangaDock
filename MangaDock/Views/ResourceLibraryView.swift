@@ -15,6 +15,7 @@ struct ResourceLibraryView: View {
     @ObservedObject private var statusStore = ServerStatusStore.shared
     @ObservedObject private var absAccounts = ABSAccountStore.shared
     @ObservedObject private var absStatusStore = ABSStatusStore.shared
+    @ObservedObject private var aidokuStore = AidokuSourceStore.shared
 
     @State private var query = ""
     @State private var path: [NavTarget] = []
@@ -29,6 +30,7 @@ struct ResourceLibraryView: View {
     @State private var pendingDelete: AppStore.AccountRef?
     @State private var pendingDeleteABS: ABSAccountStore.Account?
     @State private var toast: String?
+    @State private var showAidokuCatalog = false
 
     private enum SheetTarget: Identifiable {
         case add(ServerKind)
@@ -68,7 +70,8 @@ struct ResourceLibraryView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if all.isEmpty && absAccounts.accounts.isEmpty {
+                    if all.isEmpty && absAccounts.accounts.isEmpty
+                        && aidokuStore.installed.isEmpty {
                         emptyState
                     } else if all.isEmpty {
                         Text("还没有漫画服务器，点右上角 ＋ 添加 WebDAV 或 Komga。")
@@ -117,6 +120,9 @@ struct ResourceLibraryView: View {
                     absSection
                         .padding(.top, 8)
 
+                    aidokuSection
+                        .padding(.top, 8)
+
                     localCard
                         .padding(.top, 4)
                 }
@@ -140,6 +146,11 @@ struct ResourceLibraryView: View {
                         } label: {
                             Label("Audiobookshelf（听书）", systemImage: "headphones")
                         }
+                        Button {
+                            showAidokuCatalog = true
+                        } label: {
+                            Label("图源（社区漫画源）", systemImage: "globe")
+                        }
                     } label: {
                         Image(systemName: "plus")
                     }
@@ -149,6 +160,12 @@ struct ResourceLibraryView: View {
             .refreshable {
                 await statusStore.probe(accounts: all, store: store, force: true)
                 await absStatusStore.probe(accounts: absAccounts.accounts, force: true)
+            }
+            .background {
+                NavigationLink(isActive: $showAidokuCatalog) {
+                    AidokuCatalogView().hidesRootBar()
+                } label: { EmptyView() }
+                .hidden()
             }
             .libraryNavigation()
             .overlay(alignment: .top) { toastView }
@@ -298,6 +315,102 @@ struct ResourceLibraryView: View {
                 }
             }
         }
+    }
+
+    // MARK: - 图源（Aidoku 社区源）
+
+    /// 图源与服务器同列资源库（3.46 合并，原独立图源 Tab 取消）：
+    /// 一源一张卡，点进浏览页；末尾固定一张添加卡。
+    private var aidokuSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("图源")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: columns, spacing: 12) {
+                ForEach(aidokuStore.installed) { source in
+                    NavigationLink {
+                        AidokuSourceBrowseView(source: source).hidesRootBar()
+                    } label: {
+                        aidokuCard(source)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            aidokuStore.remove(sourceID: source.id)
+                        } label: {
+                            Label("删除图源", systemImage: "trash")
+                        }
+                    }
+                }
+                NavigationLink {
+                    AidokuCatalogView().hidesRootBar()
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12,
+                                             style: .continuous)
+                                .fill(Color(.tertiarySystemFill))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: "plus")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("添加图源")
+                                .font(.subheadline.weight(.semibold))
+                            Text("社区漫画源")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 18,
+                                             style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18,
+                                         style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.05),
+                                          lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 18,
+                                                   style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func aidokuCard(_ source: InstalledAidokuSource) -> some View {
+        HStack(spacing: 12) {
+            AidokuSourceIconView(source: source, size: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text("v\(source.version)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 18,
+                                         style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18,
+                                       style: .continuous))
     }
 
     // MARK: - 本地文件

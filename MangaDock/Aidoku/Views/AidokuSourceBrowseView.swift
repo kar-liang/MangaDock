@@ -202,7 +202,7 @@ struct AidokuSourceBrowseView: View {
             footer
         }
         .refreshable {
-            await reload()
+            await reload(forceRefresh: true)
         }
     }
 
@@ -242,7 +242,7 @@ struct AidokuSourceBrowseView: View {
 
     private func mangaCell(_ manga: AidokuManga) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            AsyncCoverView(runner: runner, cover: manga.cover)
+            AsyncCoverView(runner: runner, cover: manga.cover, title: manga.title)
             Text(manga.title)
                 .font(.caption)
                 .lineLimit(2)
@@ -258,8 +258,8 @@ struct AidokuSourceBrowseView: View {
     // MARK: - 加载
 
     @MainActor
-    private func reload() async {
-        await fetchPage(1, replacing: true)
+    private func reload(forceRefresh: Bool = false) async {
+        await fetchPage(1, replacing: true, forceRefresh: forceRefresh)
     }
 
     private func loadNextPageIfNeeded(force: Bool = false) {
@@ -272,7 +272,8 @@ struct AidokuSourceBrowseView: View {
     }
 
     @MainActor
-    private func fetchPage(_ targetPage: Int, replacing: Bool) async {
+    private func fetchPage(_ targetPage: Int, replacing: Bool,
+                           forceRefresh: Bool = false) async {
         guard let runner = resolveRunner() else { return }
         loadToken += 1
         let token = loadToken
@@ -285,7 +286,8 @@ struct AidokuSourceBrowseView: View {
         do {
             let result = try await runner.search(query: submittedQuery,
                                                  page: targetPage,
-                                                 filters: filterValues)
+                                                 filters: filterValues,
+                                                 forceRefresh: forceRefresh)
             // 期间又发起了新加载（切筛选/搜索），这次结果作废
             guard token == loadToken else { return }
             if replacing {
@@ -340,6 +342,8 @@ struct AidokuSourceBrowseView: View {
 struct AsyncCoverView: View {
     let runner: AidokuSourceRunner?
     let cover: String?
+    /// 封面加载失败时按标题去 Bangumi 找封面兜底。
+    var title: String? = nil
 
     @State private var image: UIImage?
     @State private var failed = false
@@ -381,19 +385,38 @@ struct AsyncCoverView: View {
     private func load() async {
         image = nil
         failed = false
-        guard let runner, let cover, !cover.isEmpty else { return }
-        do {
-            let data = try await runner.fetchCover(urlString: cover)
-            guard !Task.isCancelled else { return }
-            if let decoded = UIImage(data: data) {
+        if let runner, let cover, !cover.isEmpty {
+            do {
+                let data = try await runner.fetchCover(urlString: cover)
+                guard !Task.isCancelled else { return }
+                if let decoded = UIImage(data: data) {
+                    image = decoded
+                    return
+                }
+            } catch {
+                if Task.isCancelled { return }
+            }
+        }
+        // 源封面没加载出来：Bangumi 按标题兜底（同样走磁盘缓存）
+        if let title,
+           let entry = await BangumiCover.shared.entry(title: title),
+           let coverURL = entry.cover {
+            let cacheKey = "cover|" + coverURL
+            var data = AidokuImageCache.shared.data(forKey: cacheKey)
+            if data == nil, let url = URL(string: coverURL),
+               let (fetched, _) = try? await URLSession.shared.data(
+                   from: url) {
+                AidokuImageCache.shared.store(fetched, forKey: cacheKey)
+                data = fetched
+            }
+            if let data, !Task.isCancelled,
+               let decoded = UIImage(data: data) {
                 image = decoded
-            } else {
-                failed = true
+                return
             }
-        } catch {
-            if !Task.isCancelled {
-                failed = true
-            }
+        }
+        if !Task.isCancelled {
+            failed = true
         }
     }
 }

@@ -6,6 +6,9 @@ import SwiftUI
 /// 现在只做一件事：让用户选 WebDAV 还是 Komga，然后进统一的添加页。
 /// 保存成功后 `store.isConfigured` 变真，RootView 自动切到主界面。
 struct FirstRunView: View {
+    /// 不配服务器也能用图源：点「图源漫画」跳过引导进主界面。
+    /// 标记持久化，之后冷启动不再卡在引导页。
+    @AppStorage("mangadock.firstrun.skipped") private var skipped = false
     @State private var addingKind: ServerKind?
     @State private var addingABS = false
 
@@ -76,6 +79,39 @@ struct FirstRunView: View {
                         Text("Audiobookshelf")
                             .font(.headline)
                         Text("听有声书，进度与服务器同步")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 20)
+
+            Button {
+                UserDefaults.standard.set(true, forKey: "mangadock.openSourcesOnLaunch")
+                skipped = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(width: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("图源漫画")
+                            .font(.headline)
+                        Text("不用服务器，添加社区图源直接看")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.leading)
