@@ -376,7 +376,19 @@ final class AidokuWebViewBridge {
     static func syncCookies(_ records: [AidokuCookieRecord],
                             into storage: HTTPCookieStorage) {
         for record in records {
-            if let cookie = record.makeHTTPCookie() {
+            guard let cookie = record.makeHTTPCookie() else {
+                continue
+            }
+            // 独立 HTTPCookieStorage 上 setCookie 存不回
+            // （CI 实测 cookies(for:) 为空），用带 URL 的
+            // setCookies 明确归属域。
+            let host = record.domain.hasPrefix(".")
+                ? String(record.domain.dropFirst())
+                : record.domain
+            if let url = URL(string: "https://\(host)/") {
+                storage.setCookies(
+                    [cookie], for: url, mainDocumentURL: url)
+            } else {
                 storage.setCookie(cookie)
             }
         }
