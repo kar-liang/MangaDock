@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.55 (build 191)
+
+- CF 修复：挑战检测不限状态码（自定义挑战页 200 返回）；回灌 cookie 持久化，重启不丢。
+
 ## 3.54 (build 190)
 
 - CF 修复：net 请求强制宿主 UA，与 WebView 过验证 UA 一致（cf_clearance 绑定 UA，源自设桌面 UA 导致回灌失效）。

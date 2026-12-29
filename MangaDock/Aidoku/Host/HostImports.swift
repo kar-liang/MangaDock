@@ -296,6 +296,13 @@ final class AidokuHostContext {
         config.httpAdditionalHeaders = ["User-Agent": Self.userAgent]
         self.session = URLSession(configuration: config)
         self.defaults = defaults ?? AidokuHostDefaults(sourceID: sourceID)
+        if case .string(let json)? = self.defaults.value(
+            forKey: "host.manualCookies"),
+           let data = json.data(using: .utf8),
+           let saved = try? JSONDecoder().decode(
+               [AidokuCookieRecord].self, from: data) {
+            self.manualCookies = saved
+        }
     }
 
     // MARK: 分发
@@ -810,7 +817,13 @@ final class AidokuHostContext {
             }
             manualCookies.append(record)
         }
+        let snapshot = manualCookies
         manualCookiesLock.unlock()
+        if let data = try? JSONEncoder().encode(snapshot),
+           let json = String(data: data, encoding: .utf8) {
+            defaults.setValue(
+                .string(json), forKey: "host.manualCookies")
+        }
     }
 
     private func firstElement(rid: Int32) -> Element? {

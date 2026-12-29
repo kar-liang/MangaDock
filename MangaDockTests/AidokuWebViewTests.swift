@@ -39,10 +39,10 @@ final class AidokuWebViewTests: XCTestCase {
         XCTAssertFalse(AidokuCloudflareDetector.isChallenge(
             statusCode: 403, headers: [:],
             body: Data("Forbidden".utf8)))
-        // 无状态码不判
-        XCTAssertFalse(AidokuCloudflareDetector.isChallenge(
-            statusCode: nil, headers: [:],
-            body: Data("challenge-platform".utf8)))
+        // 强标记任何状态码都判（自定义挑战页 200）
+        XCTAssertTrue(AidokuCloudflareDetector.isChallenge(
+            statusCode: 200, headers: [:],
+            body: Data("<title>请完成验证</title>".utf8)))
     }
 
     // MARK: 弹窗决策

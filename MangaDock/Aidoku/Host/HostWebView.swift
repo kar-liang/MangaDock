@@ -39,7 +39,7 @@ import WebKit
 // 还在（有效期内免重复验证）。
 
 /// guest Cookie 的宿主镜像（postcard 字段序照 aidoku-rs）。
-struct AidokuCookieRecord: Equatable {
+struct AidokuCookieRecord: Equatable, Codable {
     var name: String
     var value: String
     /// Unix 秒；nil = session cookie。
@@ -141,15 +141,21 @@ struct AidokuCookieRecord: Equatable {
 /// 只认强信号，避免把正常页面里提到 Cloudflare 的文字误判：
 /// cf-mitigated: challenge 头，或 403/503 + 挑战页特征标记。
 enum AidokuCloudflareDetector {
-    static let markers = [
+    /// 强标记：任何状态码都算挑战（自定义挑战页 200 返回）。
+    static let strongMarkers = [
         "challenge-platform",
         "cf-chl",
         "__cf_chl",
         "cdn-cgi/challenge",
+        "请完成验证",
+    ]
+    /// 弱标记：只在 403/503 时算，防正常页文字误判。
+    static let weakMarkers = [
         "just a moment",
         "attention required",
         "checking your browser",
     ]
+    static var markers: [String] { strongMarkers + weakMarkers }
 
     static func isChallenge(statusCode: Int?,
                             headers: [String: String],
@@ -160,14 +166,16 @@ enum AidokuCloudflareDetector {
                 return true
             }
         }
-        guard statusCode == 403 || statusCode == 503 else {
-            return false
-        }
-        // 挑战页不大（实测 23.6KB），只扫前 64KB 足够且快。
         let prefix = body.prefix(64 * 1024)
         guard let text = String(data: prefix, encoding: .utf8)?
             .lowercased() else { return false }
-        return markers.contains { text.contains($0) }
+        if strongMarkers.contains(where: { text.contains($0) }) {
+            return true
+        }
+        guard statusCode == 403 || statusCode == 503 else {
+            return false
+        }
+        return weakMarkers.contains { text.contains($0) }
     }
 
     /// 页面内检测脚本：返回 "1" 表示当前 DOM 仍是挑战页。
