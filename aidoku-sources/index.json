@@ -1,0 +1,17 @@
+{
+  "name": "MangaDock 图源",
+  "sources": [
+    {
+      "id": "zh.miwumh",
+      "name": "MIWU迷雾漫画",
+      "version": 1,
+      "iconURL": "zh.miwumh.png",
+      "downloadURL": "zh.miwumh-v1.aix",
+      "languages": [
+        "zh"
+      ],
+      "baseURL": "https://miwumh.com",
+      "minAppVersion": "0.7.1"
+    }
+  ]
+}
