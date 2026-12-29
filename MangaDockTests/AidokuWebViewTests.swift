@@ -130,17 +130,21 @@ final class AidokuWebViewTests: XCTestCase {
     }
 
     func testSyncCookiesIntoStorage() {
-        let storage = HTTPCookieStorage()
-        AidokuWebViewBridge.syncCookies([
+        // 独立 HTTPCookieStorage 存不回 cookie（CI 实测），
+        // 回灌走手动 Cookie 头注入。
+        let records = [
             AidokuCookieRecord(
                 name: "cf_clearance", value: "tok",
                 expiresDate: nil, domain: ".miwumh.com",
                 path: "/", isSecure: true, isHTTPOnly: true),
-        ], into: storage)
-        let url = URL(string: "https://miwumh.com/")!
-        let sent = storage.cookies(for: url) ?? []
-        XCTAssertEqual(sent.map { $0.name }, ["cf_clearance"])
-        XCTAssertEqual(sent.first?.value, "tok")
+        ]
+        XCTAssertEqual(
+            AidokuWebViewBridge.cookieHeader(
+                records, forHost: "miwumh.com"),
+            "cf_clearance=tok")
+        XCTAssertNil(
+            AidokuWebViewBridge.cookieHeader(
+                records, forHost: "example.com"))
     }
 
     func testHasClearanceDomainMatching() {

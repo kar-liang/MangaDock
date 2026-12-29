@@ -394,6 +394,17 @@ final class AidokuWebViewBridge {
         }
     }
 
+    /// 手动 Cookie 头：独立 HTTPCookieStorage 存不回 cookie
+    /// （CI 两轮实测），回灌改走宿主手动注入请求头。
+    static func cookieHeader(
+        _ records: [AidokuCookieRecord], forHost host: String
+    ) -> String? {
+        let pairs = records.filter {
+            AidokuCookieRecord.domainMatches(cookieDomain: $0.domain, host: host)
+        }.map { "\($0.name)=\($0.value)" }
+        return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
+    }
+
     // MARK: 主线程实现
 
     private func ensureWebView() -> WKWebView {

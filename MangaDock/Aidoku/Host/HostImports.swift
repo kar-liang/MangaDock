@@ -260,6 +260,9 @@ final class AidokuHostContext {
     /// session 的 cookie 罐（回灌 cf_clearance 用，与 config 里
     /// 塞的是同一个实例）。
     let cookieStorage: HTTPCookieStorage
+    /// 手动回灌的 cookie（CF/登录），sendOnce 注入 Cookie 头。
+    private var manualCookies: [AidokuCookieRecord] = []
+    private let manualCookiesLock = NSLock()
     let defaults: AidokuHostDefaults
     /// CF 验证串行化：send_all 并发命中挑战时只弹一次窗，
     /// 其余等 cookie 回灌后直接重试。
@@ -731,6 +734,23 @@ final class AidokuHostContext {
         for (key, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: key)
         }
+        if let host = url.host {
+            manualCookiesLock.lock()
+            let header = AidokuWebViewBridge.cookieHeader(
+                manualCookies, forHost: host)
+            manualCookiesLock.unlock()
+            if let header {
+                if let existing = urlRequest.value(
+                    forHTTPHeaderField: "Cookie") {
+                    urlRequest.setValue(
+                        existing + "; " + header,
+                        forHTTPHeaderField: "Cookie")
+                } else {
+                    urlRequest.setValue(
+                        header, forHTTPHeaderField: "Cookie")
+                }
+            }
+        }
         // UA 强制与 WebView 一致：cf_clearance 绑 UA，源自设
         // 的 UA 若与过验证时不同，回灌的 cookie 照样被拦。
         urlRequest.setValue(Self.userAgent,
@@ -771,7 +791,7 @@ final class AidokuHostContext {
             return -2
         }
         let cookies = bridge.cookiesBlocking()
-        AidokuWebViewBridge.syncCookies(cookies, into: cookieStorage)
+        syncCookies(cookies)
         return descriptors.put(
             .buffer(AidokuCookieRecord.encodeList(cookies)))
     }
@@ -779,6 +799,14 @@ final class AidokuHostContext {
     /// 把外部（web 登录页）拿到的 cookie 回灌进本源 session。
     func syncCookies(_ records: [AidokuCookieRecord]) {
         AidokuWebViewBridge.syncCookies(records, into: cookieStorage)
+        manualCookiesLock.lock()
+        for record in records {
+            manualCookies.removeAll {
+                $0.name == record.name && $0.domain == record.domain
+            }
+            manualCookies.append(record)
+        }
+        manualCookiesLock.unlock()
     }
 
     private func firstElement(rid: Int32) -> Element? {
@@ -868,8 +896,7 @@ final class AidokuHostContext {
                                  forHTTPHeaderField: "User-Agent")
             resolved = bridge.loadBlocking(request: pageRequest)
             if resolved {
-                AidokuWebViewBridge.syncCookies(
-                    bridge.cookiesBlocking(), into: cookieStorage)
+                syncCookies(bridge.cookiesBlocking())
                 challengeCancelledAt[host] = nil
                 challengeResolvedAt[host] = Date()
             } else {
