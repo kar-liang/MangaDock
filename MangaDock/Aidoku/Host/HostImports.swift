@@ -7,8 +7,8 @@ import SwiftSoup
 // 探针已用真实 .aix + 真实站点验证过。注册表是数据驱动的。
 // 二期 P2 补齐 MIWU 40 个 import 的注册：net/html/std/env 实做，
 // js 6 个先注册错误桩，缺注册会实例化失败。P4 实做其中
-// context_create/context_eval（见 HostJS.swift），webview 4 个
-// 保持错误桩（P5，CF 路线未定前不碰）。
+// context_create/context_eval（见 HostJS.swift），P5 实做
+// webview 4 个 + CF 验证（见 HostWebView.swift）。
 //
 // 所有 import 都在源的串行 WASM 队列线程上执行；net.send 在这里
 // 同步等 URLSession 完成（信号量），所以绝不能在主线程调 WASM。
@@ -55,7 +55,7 @@ enum AidokuImportID: Int32 {
     case htmlHasClass
     case htmlSetText
     // js 是 P4/P5 的范围，P2 只注册错误桩保证 MIWU 能实例化；
-    // P4 实做 context_create/context_eval，webview 4 个仍是桩。
+    // P4 实做 context_create/context_eval，P5 实做 webview 4 个。
     case jsContextCreate
     case jsContextEval
     case jsWebViewCreate
@@ -257,7 +257,22 @@ final class AidokuHostContext {
     /// 崩溃时能看出 guest 走到了哪一步。
     private var seenImports: Set<Int32> = []
     let session: URLSession
+    /// session 的 cookie 罐（回灌 cf_clearance 用，与 config 里
+    /// 塞的是同一个实例）。
+    let cookieStorage: HTTPCookieStorage
     let defaults: AidokuHostDefaults
+    /// CF 验证串行化：send_all 并发命中挑战时只弹一次窗，
+    /// 其余等 cookie 回灌后直接重试。
+    private let challengeLock = NSLock()
+    /// 每域名最近一次用户取消验证的时间（冷却防反复弹窗）。
+    private var challengeCancelledAt: [String: Date] = [:]
+    /// 每域名最近一次验证通过的时间：send_all 并发命中时，
+    /// 后到者发现刚通过就不再弹窗、直接带 cookie 重试。
+    private var challengeResolvedAt: [String: Date] = [:]
+    /// 宿主侧 CF 过验证用的桥（与源自建 webview 共用按源
+    /// 隔离的数据存储，cookie 互通）。只在 challengeLock 内
+    /// 或 WASM 线程访问。
+    private var challengeBridge: AidokuWebViewBridge?
     /// env.send_partial_result 最近一次回送的 postcard 数据（只读拷贝，
     /// 所有权仍归 guest，宿主不调 free_result）。UI 承接是后续阶段，
     /// P2 先捕获留存，避免源调到时无注册而 trap。
@@ -268,7 +283,9 @@ final class AidokuHostContext {
         let config = URLSessionConfiguration.ephemeral
         // 每源独立 cookie 罐：源之间不能互相读到登录态（当前 MVP
         // 还没有登录，但隔离从第一天就做，二期不用改）。
-        config.httpCookieStorage = HTTPCookieStorage()
+        let storage = HTTPCookieStorage()
+        config.httpCookieStorage = storage
+        self.cookieStorage = storage
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
         config.timeoutIntervalForRequest = 30
@@ -529,14 +546,19 @@ final class AidokuHostContext {
         case .jsContextEval:
             return jsContextEval(rid: arg(0), ptr: arg(1),
                                  length: arg(2), memory: memory)
-        case .jsWebViewCreate, .jsWebViewLoad,
-             .jsWebViewEval, .jsWebViewGetCookies:
-            // P5 范围：明确错误码桩（-1 MissingResult）。源若真调
-            // webview，会在这里拿到 -1 并走自己的错误分支，
-            // 日志里能一眼看出卡在 webview 未实现。
-            AppLog.warn(.aidoku,
-                        "[\(sourceID)] js import 尚未实现（P5）：\(id.name)")
-            return -1
+        case .jsWebViewCreate:
+            // 桥对象先建，WKWebView 懒到主线程首次 load 时建；
+            // 表满 put 返回 -1，guest 不检查，后续 load 拿 -2。
+            let bridge = AidokuWebViewBridge(
+                sourceID: sourceID, userAgent: Self.userAgent)
+            return descriptors.put(.webView(bridge))
+        case .jsWebViewLoad:
+            return webViewLoad(webViewRID: arg(0), requestRID: arg(1))
+        case .jsWebViewEval:
+            return webViewEval(rid: arg(0), ptr: arg(1),
+                               length: arg(2), memory: memory)
+        case .jsWebViewGetCookies:
+            return webViewGetCookies(rid: arg(0))
         }
     }
 
@@ -687,6 +709,78 @@ final class AidokuHostContext {
         return descriptors.put(.buffer(Data(result.utf8)))
     }
 
+    /// js.webview_load：guest 规格里 load 本身不阻塞、靠
+    /// wait_for_load 同步，但 MIWU 没 import wait，所以这里
+    /// 直接阻塞到加载完成/过验证/取消/超时（见 HostWebView）。
+    /// 错误码：webview rid 无效 -2 InvalidContext，请求 rid
+    /// 无效或 URL 缺失 -5 InvalidRequest，加载失败/用户取消
+    /// -1 MissingResult。成功后 cookie 回灌 session。
+    private func webViewLoad(webViewRID: Int32,
+                             requestRID: Int32) -> Int32 {
+        guard let bridge = descriptors.webView(webViewRID) else {
+            return -2
+        }
+        guard let request = descriptors.request(requestRID),
+              let urlString = request.url,
+              let url = URL(string: urlString),
+              url.scheme == "http" || url.scheme == "https"
+        else { return -5 }
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = request.method
+        urlRequest.httpBody = request.body
+        for (key, value) in request.headers {
+            urlRequest.setValue(value, forHTTPHeaderField: key)
+        }
+        // UA 强制与 WebView 一致：cf_clearance 绑 UA，源自设
+        // 的 UA 若与过验证时不同，回灌的 cookie 照样被拦。
+        urlRequest.setValue(Self.userAgent,
+                            forHTTPHeaderField: "User-Agent")
+        // UA 强制与 net/WebView 一致（cf_clearance 绑 UA）。
+        urlRequest.setValue(Self.userAgent,
+                            forHTTPHeaderField: "User-Agent")
+        guard bridge.loadBlocking(request: urlRequest) else {
+            return -1
+        }
+        AidokuWebViewBridge.syncCookies(
+            bridge.cookiesBlocking(), into: cookieStorage)
+        return 0
+    }
+
+    /// js.webview_eval：校验顺序与 context_eval 一致
+    /// （先字符串 -3，后上下文 -2，执行失败 -1）。
+    private func webViewEval(rid: Int32, ptr: Int32, length: Int32,
+                             memory: GuestMemory) -> Int32 {
+        guard length >= 0,
+              length <= Int32(AidokuJSContext.maxScriptBytes),
+              let data = memory.read(ptr: ptr, length: length),
+              let script = String(bytes: data, encoding: .utf8)
+        else { return -3 }
+        guard let bridge = descriptors.webView(rid) else {
+            return -2
+        }
+        guard let result = bridge.evalBlocking(script: script) else {
+            return -1
+        }
+        return descriptors.put(.buffer(Data(result.utf8)))
+    }
+
+    /// js.webview_get_cookies：返回 postcard Vec<Cookie>；
+    /// 顺手回灌 session，源取 cookie 的同时 net 层也同步。
+    private func webViewGetCookies(rid: Int32) -> Int32 {
+        guard let bridge = descriptors.webView(rid) else {
+            return -2
+        }
+        let cookies = bridge.cookiesBlocking()
+        AidokuWebViewBridge.syncCookies(cookies, into: cookieStorage)
+        return descriptors.put(
+            .buffer(AidokuCookieRecord.encodeList(cookies)))
+    }
+
+    /// 把外部（web 登录页）拿到的 cookie 回灌进本源 session。
+    func syncCookies(_ records: [AidokuCookieRecord]) {
+        AidokuWebViewBridge.syncCookies(records, into: cookieStorage)
+    }
+
     private func firstElement(rid: Int32) -> Element? {
         switch descriptors.get(rid) {
         case .element(let element, _): return element
@@ -739,10 +833,63 @@ final class AidokuHostContext {
         return performSend(request)
     }
 
-    /// 单个请求的同步发送。net.send 在 WASM 线程调用，
-    /// net.send_all 在并发队列调用；只碰传入的请求对象与
-    /// 线程安全的 session/AppLog，不碰 descriptor 表。
+    /// 单个请求的同步发送，带 CF 挑战拦截（P5）：响应是
+    /// Cloudflare 验证页时弹 WebView 让用户过验证，cookie
+    /// 回灌 session 后原请求重试一次。挑战页意味着请求被
+    /// CF 边缘拦下、没到源站，所以含 POST 的重试不会重复
+    /// 提交。用户取消则把挑战页原样还给源（冷却期内不再弹）。
     private func performSend(_ request: AidokuHostRequest) -> Int32 {
+        let code = sendOnce(request)
+        guard code == 0, let data = request.data,
+              AidokuCloudflareDetector.isChallenge(
+                statusCode: request.statusCode,
+                headers: request.responseHeaders, body: data),
+              let urlString = request.finalURL ?? request.url,
+              let url = URL(string: urlString),
+              let host = url.host
+        else { return code }
+        challengeLock.lock()
+        let shouldPresent = AidokuChallengePolicy.shouldPresent(
+            isChallenge: true, alreadyRetried: false,
+            lastCancelledAt: challengeCancelledAt[host], now: Date())
+        var resolved = false
+        if let resolvedAt = challengeResolvedAt[host],
+           Date().timeIntervalSince(resolvedAt) < 60 {
+            resolved = true
+        } else if shouldPresent {
+            AppLog.breadcrumb(
+                .aidoku,
+                "[\(sourceID)] net 命中 CF 验证 \(AppLog.redactURL(url))，弹出过验证")
+            let bridge = challengeBridge ?? AidokuWebViewBridge(
+                sourceID: sourceID, userAgent: Self.userAgent)
+            challengeBridge = bridge
+            var pageRequest = URLRequest(url: url)
+            pageRequest.setValue(Self.userAgent,
+                                 forHTTPHeaderField: "User-Agent")
+            resolved = bridge.loadBlocking(request: pageRequest)
+            if resolved {
+                AidokuWebViewBridge.syncCookies(
+                    bridge.cookiesBlocking(), into: cookieStorage)
+                challengeCancelledAt[host] = nil
+                challengeResolvedAt[host] = Date()
+            } else {
+                challengeCancelledAt[host] = Date()
+                AppLog.warn(
+                    .aidoku,
+                    "[\(sourceID)] CF 验证未完成（取消/超时），挑战页原样返回源")
+            }
+        }
+        challengeLock.unlock()
+        guard resolved else { return code }
+        AppLog.breadcrumb(
+            .aidoku, "[\(sourceID)] CF 验证通过，重试原请求")
+        return sendOnce(request)
+    }
+
+    /// 单次同步发送（不含 CF 重试）。net.send 在 WASM 线程
+    /// 调用，net.send_all 在并发队列调用；只碰传入的请求
+    /// 对象与线程安全的 session/AppLog，不碰 descriptor 表。
+    private func sendOnce(_ request: AidokuHostRequest) -> Int32 {
         guard let urlString = request.url,
               let url = URL(string: urlString) else { return -9 }
 

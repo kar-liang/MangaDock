@@ -236,6 +236,47 @@ final class AidokuSourceRunner {
         }
     }
 
+    /// web 登录（P5）：调源导出
+    /// handle_web_login(key, keys, values) -> Result<bool>，
+    /// cookies 是网页登录后 WebView 里的 cookie 键值对。
+    /// 持久化不在这里做，成功落盘走 AidokuLoginState。
+    func handleWebLogin(key: String,
+                        cookies: [String: String]) async throws -> Bool {
+        do {
+            return try await run { runner in
+                let encoded = AidokuWebLoginCodec.encodeCookies(cookies)
+                let keyRID = runner.context.descriptors.put(
+                    .buffer(AidokuBasicLoginCodec.encodeParameter(key)))
+                let keysRID = runner.context.descriptors.put(
+                    .buffer(encoded.keys))
+                let valuesRID = runner.context.descriptors.put(
+                    .buffer(encoded.values))
+                defer {
+                    runner.context.descriptors.remove(keyRID)
+                    runner.context.descriptors.remove(keysRID)
+                    runner.context.descriptors.remove(valuesRID)
+                }
+                let data = try runner.callExport(
+                    "handle_web_login",
+                    args: [keyRID, keysRID, valuesRID])
+                return try AidokuBasicLoginCodec.decodeResult(data)
+            }
+        } catch {
+            if AidokuWebLoginCodec.isUnimplemented(
+                errorDescription: error.localizedDescription) {
+                throw AidokuError.unsupportedSource(
+                    "这个图源未实现网页登录（handle_web_login）")
+            }
+            throw error
+        }
+    }
+
+    /// 把网页登录/CF 验证拿到的 cookie 回灌进本源 session，
+    /// 后续 net 请求自动带上（UA 已统一，见 HostWebView）。
+    func syncCookies(_ records: [AidokuCookieRecord]) {
+        context.syncCookies(records)
+    }
+
     /// 经源的 get_image_request 改写 URL/headers 后下载。
     /// 源没实现这个导出时退回直连（带站点 Referer）。
     func fetchImage(urlString: String,

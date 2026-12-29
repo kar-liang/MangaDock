@@ -60,6 +60,30 @@ enum AidokuBasicLoginCodec {
     }
 }
 
+/// handle_web_login 的参数编码（P5）：key 是 postcard String，
+/// cookies 拆成 keys/values 两个 Vec<String> 描述符
+/// （aidoku-rs WebLoginHandler，宏里 zip 成 HashMap）。
+/// 键排序后编码，保证同一组 cookie 编码确定（可单测）。
+enum AidokuWebLoginCodec {
+    static func encodeCookies(
+        _ cookies: [String: String]
+    ) -> (keys: Data, values: Data) {
+        let sortedKeys = cookies.keys.sorted()
+        var keysWriter = PostcardWriter()
+        keysWriter.stringList(sortedKeys)
+        var valuesWriter = PostcardWriter()
+        valuesWriter.stringList(sortedKeys.map { cookies[$0] ?? "" })
+        return (keysWriter.data, valuesWriter.data)
+    }
+
+    static func isUnimplemented(errorDescription: String) -> Bool {
+        let lowered = errorDescription.lowercased()
+        return (lowered.contains("handle_web_login")
+                && lowered.contains("not found"))
+            || lowered.contains("错误码 -2")
+    }
+}
+
 /// 一个 login 设置项的宿主侧登录态，读写都走该源的 defaults。
 struct AidokuLoginState {
     let defaults: AidokuHostDefaults
@@ -92,6 +116,13 @@ struct AidokuLoginState {
         defaults.setValue(nil, forKey: passwordKey)
         defaults.setValue(.string(username), forKey: usernameKey)
         defaults.setValue(.string(password), forKey: passwordKey)
+        defaults.setValue(.bool(true), forKey: key)
+    }
+
+    /// web 登录成功落盘：只置登录态标记，cookie 本身在
+    /// WebView 数据存储与 session cookie 罐里（按源隔离），
+    /// 不进 defaults。
+    func recordWebSuccess() {
         defaults.setValue(.bool(true), forKey: key)
     }
 

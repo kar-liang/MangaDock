@@ -231,15 +231,16 @@ final class AidokuJSTests: XCTestCase {
                        "2")
     }
 
-    // MARK: webview 保持错误桩（P5）
+    // MARK: webview 已实做（P5，详见 AidokuWebViewTests）
 
-    func testWebViewImportsRemainErrorStubs() {
+    func testWebViewCreateAndInvalidDescriptors() {
         let harness = Harness()
-        for id in [AidokuImportID.jsWebViewCreate, .jsWebViewLoad,
-                   .jsWebViewEval, .jsWebViewGetCookies] {
-            XCTAssertEqual(harness.callInt(id, [0, 0, 0]), -1,
-                           "\(id.name) 应保持明确错误码桩")
-        }
+        let created = harness.callInt(.jsWebViewCreate, [])
+        XCTAssertGreaterThan(created, 0)
+        XCTAssertEqual(harness.callInt(.jsWebViewLoad, [0, 0]), -2)
+        XCTAssertEqual(
+            harness.callInt(.jsWebViewGetCookies, [0]), -2)
+        _ = harness.callInt(.stdDestroy, [slot(created)])
     }
 
     // MARK: AidokuJSContext 直测

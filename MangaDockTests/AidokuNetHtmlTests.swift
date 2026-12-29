@@ -105,15 +105,25 @@ final class AidokuNetHtmlTests: XCTestCase {
         XCTAssertEqual(AidokuImportID.defaultsSet.rawValue, 25)
     }
 
-    func testWebViewImportsAreExplicitErrorStubs() {
-        // P4 已实做 context_create/context_eval（见 AidokuJSTests），
-        // webview 4 个保持错误桩到 P5。
+    func testWebViewImportsValidateDescriptors() {
+        // P5 已实做 webview 4 个（见 AidokuWebViewTests）：
+        // 无效 rid 走 JsError 错误码，不再是统一 -1 桩。
         let harness = Harness()
-        for id in [AidokuImportID.jsWebViewCreate, .jsWebViewLoad,
-                   .jsWebViewEval, .jsWebViewGetCookies] {
-            XCTAssertEqual(harness.callInt(id, [0, 0, 0]), -1,
-                           "\(id.name) 应返回明确错误码桩")
-        }
+        let created = harness.callInt(.jsWebViewCreate, [])
+        XCTAssertGreaterThan(created, 0)
+        // webview rid 无效 -> -2 InvalidContext
+        XCTAssertEqual(
+            harness.callInt(.jsWebViewLoad, [0, 0]), -2)
+        XCTAssertEqual(
+            harness.callInt(.jsWebViewGetCookies, [0]), -2)
+        // eval 先查字符串（空脚本合法）再查上下文 -> -2
+        XCTAssertEqual(
+            harness.callInt(.jsWebViewEval, [0, 0, 0]), -2)
+        // 请求 rid 无效 -> -5 InvalidRequest
+        XCTAssertEqual(
+            harness.callInt(
+                .jsWebViewLoad, [slot(created), 0]), -5)
+        _ = harness.callInt(.stdDestroy, [slot(created)])
     }
 
     // MARK: std.current_date / parse_date
