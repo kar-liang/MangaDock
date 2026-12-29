@@ -921,11 +921,41 @@ final class AidokuHostContext {
                     "[\(sourceID)] CF 验证未完成（取消/超时），挑战页原样返回源")
             }
         }
+        let bridge = challengeBridge
         challengeLock.unlock()
         guard resolved else { return code }
         AppLog.breadcrumb(
             .aidoku, "[\(sourceID)] CF 验证通过，重试原请求")
-        return sendOnce(request)
+        let retryCode = sendOnce(request)
+        if retryCode == 0, let data = request.data,
+           AidokuCloudflareDetector.isChallenge(
+               statusCode: request.statusCode,
+               headers: request.responseHeaders, body: data),
+           let bridge {
+            // clearance 回灌仍被拦：改在 WebView 内 fetch。
+            var headers = request.headers
+            headers.removeValue(forKey: "User-Agent")
+            headers.removeValue(forKey: "Cookie")
+            let bodyText = request.body.flatMap {
+                String(data: $0, encoding: .utf8)
+            }
+            if let (status, text) = bridge.fetchBlocking(
+                url: urlString, method: request.method,
+                headers: headers, body: bodyText) {
+                AppLog.breadcrumb(
+                    .aidoku,
+                    "[\(sourceID)] WebView fetch 兜底 "
+                        + "\(text.utf8.count) 字节 状态 \(status)")
+                request.data = Data(text.utf8)
+                request.statusCode = status
+                request.finalURL = urlString
+                syncCookies(bridge.cookiesBlocking())
+                return 0
+            }
+            AppLog.warn(
+                .aidoku, "[\(sourceID)] WebView fetch 兜底失败")
+        }
+        return retryCode
     }
 
     /// 单次同步发送（不含 CF 重试）。net.send 在 WASM 线程

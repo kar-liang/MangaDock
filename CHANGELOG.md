@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.59 (build 195)
+
+- CF 兜底：clearance 回灌仍被拦时改在已过验证的 WebView 内 fetch 原请求。
+
 ## 3.58 (build 194)
 
 - CF 修复：手动 Cookie 头与强制 UA 真正落到 net.send 发送路径（此前误落 webview_load）。

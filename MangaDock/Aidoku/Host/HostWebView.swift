@@ -338,6 +338,51 @@ final class AidokuWebViewBridge {
         return succeeded
     }
 
+    /// 在已过验证的 WebView 内用 fetch 发请求（同源 cookie
+    /// 自动带上）。cf_clearance 回灌 URLSession 仍被拦时
+    /// （TLS 指纹差异），靠这条兜底。返回 (状态码, 正文)。
+    func fetchBlocking(
+        url: String, method: String,
+        headers: [String: String], body: String?
+    ) -> (Int, String)? {
+        guard !Thread.isMainThread else { return nil }
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: (Int, String)?
+        DispatchQueue.main.async {
+            let view = self.ensureWebView()
+            let script = """
+            const opts = {method: method, headers: headers,
+                          credentials: 'include'};
+            if (body !== null) opts.body = body;
+            const r = await fetch(url, opts);
+            return JSON.stringify(
+                {status: r.status, body: await r.text()});
+            """
+            view.callAsyncJavaScript(
+                script,
+                arguments: ["url": url, "method": method,
+                            "headers": headers,
+                            "body": body as Any],
+                in: nil, in: .page
+            ) { outcome in
+                if case .success(let value) = outcome,
+                   let json = value as? String,
+                   let data = json.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(
+                       with: data) as? [String: Any],
+                   let status = obj["status"] as? Int,
+                   let text = obj["body"] as? String {
+                    result = (status, text)
+                }
+                semaphore.signal()
+            }
+        }
+        if semaphore.wait(timeout: .now() + 60) == .timedOut {
+            return nil
+        }
+        return result
+    }
+
     /// 页面内执行 JS 并阻塞取结果字符串；失败返回 nil。
     func evalBlocking(script: String) -> String? {
         guard !Thread.isMainThread else { return nil }
