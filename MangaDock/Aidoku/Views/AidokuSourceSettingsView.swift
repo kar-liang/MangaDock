@@ -2,8 +2,8 @@ import SwiftUI
 
 /// 图源静态设置页（二期 P1）：渲染 settings.json 声明的设置项，
 /// 改动直接写回该源的 defaults，源下次 get 就能读到。
-/// login 的 basic 流 P3 已接（AidokuBasicLoginRow）；
-/// web 登录（P5）与 button 仍只占位展示。
+/// login 的 basic 流 P3 已接（AidokuBasicLoginRow），
+/// web 登录 P5 已接（AidokuWebLoginRow）；button 仍只占位。
 struct AidokuSourceSettingsView: View {
     let source: InstalledAidokuSource
     /// 子页面（page 型）传入自己的 items；nil = 顶层 settings.json。
@@ -137,8 +137,13 @@ struct AidokuSourceSettingsView: View {
                                     loginKey: key, defaults: defaults) {
                     revision += 1
                 }
+            } else if item.isWebLogin, let key = item.key {
+                AidokuWebLoginRow(source: source, item: item,
+                                  loginKey: key, defaults: defaults) {
+                    revision += 1
+                }
             } else {
-                // web/oauth 登录还没接（P5），不假装能登
+                // oauth 等其他方式还没接，不假装能登
                 HStack {
                     titleLabel(item)
                     Spacer()
@@ -575,6 +580,124 @@ private struct AidokuBasicLoginRow: View {
             }
         } catch {
             // 源带消息的失败、未实现、网络错误都在这里透传
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+
+/// web 登录行（P5）：弹 WebView 打开登录页（settings 的 url，
+/// 缺省源 baseURL），用户登录/过 CF 验证后点「完成」，cookie
+/// 回灌 session 并回传源的 handle_web_login；源返回 true
+/// 才落登录态标记。取消不改已有状态。
+private struct AidokuWebLoginRow: View {
+    let source: InstalledAidokuSource
+    let item: AidokuSettingItem
+    let loginKey: String
+    let defaults: AidokuHostDefaults
+    var onChange: () -> Void
+
+    @State private var isLoggingIn = false
+    @State private var errorMessage: String?
+
+    private var state: AidokuLoginState {
+        AidokuLoginState(defaults: defaults, key: loginKey)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.title ?? "网页登录")
+            if let subtitle = item.subtitle {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            HStack(spacing: 16) {
+                if state.isLoggedIn {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                        Text("已登录")
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Button {
+                    Task { await login() }
+                } label: {
+                    if isLoggingIn {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("登录中…")
+                        }
+                    } else {
+                        Text(state.isLoggedIn ? "重新登录" : "打开网页登录")
+                    }
+                }
+                .disabled(isLoggingIn)
+                if state.isLoggedIn {
+                    Button("登出", role: .destructive) {
+                        state.logout()
+                        errorMessage = nil
+                        onChange()
+                    }
+                    .disabled(isLoggingIn)
+                }
+            }
+            .frame(minHeight: 44)
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.footnote)
+                    .foregroundColor(.red)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @MainActor
+    private func login() async {
+        guard !isLoggingIn else { return }
+        guard let urlString = item.url ?? source.baseURLString,
+              let url = URL(string: urlString) else {
+            errorMessage = "这个图源没有声明登录页地址"
+            return
+        }
+        isLoggingIn = true
+        errorMessage = nil
+        defer { isLoggingIn = false }
+        // 桥的阻塞 API 不能在主线程调，放后台任务里等用户操作。
+        let bridge = AidokuWebViewBridge(
+            sourceID: source.id,
+            userAgent: AidokuHostContext.userAgent)
+        var request = URLRequest(url: url)
+        request.setValue(AidokuHostContext.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        let presented = await Task.detached {
+            bridge.loadBlocking(request: request, forcePresent: true)
+        }.value
+        guard presented else {
+            errorMessage = "已取消网页登录"
+            return
+        }
+        let records = await Task.detached {
+            bridge.cookiesBlocking()
+        }.value
+        do {
+            let runner = try AidokuSourceStore.shared
+                .runner(for: source.id)
+            runner.syncCookies(records)
+            let cookies = Dictionary(
+                records.map { ($0.name, $0.value) },
+                uniquingKeysWith: { _, last in last })
+            let succeeded = try await runner.handleWebLogin(
+                key: loginKey, cookies: cookies)
+            if succeeded {
+                state.recordWebSuccess()
+                onChange()
+            } else {
+                errorMessage = "登录失败：图源返回未通过，"
+                    + "请确认已在网页里登录成功再点完成"
+            }
+        } catch {
             errorMessage = error.localizedDescription
         }
     }

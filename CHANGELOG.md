@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.53 (build 189)
+
+- MIWU 二期 P5（爱芮）：WebView 宿主与 CF 验证（命中挑战自动弹验证、cookie 回灌重试、web 登录流）。
+
 ## 3.52 (build 188)
 
 - MIWU 二期 P4（爱芮）：JavaScriptCore 宿主（js.context_create/context_eval 实做，webview 仍为错误桩）。

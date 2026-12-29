@@ -20,6 +20,9 @@ enum AidokuDescriptor {
     /// 为了让 guest 的 std.destroy（JsContext 的 Drop）直接释放
     /// 它，不需要另维护一张表和 destroy 钩子。
     case jsContext(AidokuJSContext)
+    /// js.webview_create 的 WebView 桥（P5），同理靠 std.destroy
+    /// 释放；cookie 数据存储按源隔离，桥销毁不丢 cf_clearance。
+    case webView(AidokuWebViewBridge)
 }
 
 /// 宿主侧的 HTTP 请求对象。net.init 创建，set_url/set_header 填充，
@@ -83,6 +86,11 @@ final class DescriptorStore {
 
     func jsContext(_ id: Int32) -> AidokuJSContext? {
         if case .jsContext(let context) = objects[id] { return context }
+        return nil
+    }
+
+    func webView(_ id: Int32) -> AidokuWebViewBridge? {
+        if case .webView(let bridge) = objects[id] { return bridge }
         return nil
     }
 }

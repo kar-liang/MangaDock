@@ -16,7 +16,7 @@ import Foundation
 // - stepper      -> default 是整数存 Int、小数存 Float
 // - login/button/link/group/page 不注入默认值
 //   （login 的 basic 流 P3 已接，见 SourceLogin；
-//   web 登录是 P5，仍只占位展示）
+//   web 登录 P5 已接，见 AidokuWebLoginRow）
 
 /// settings.json 里 default 的原始 JSON 值。
 enum AidokuJSONValue: Decodable, Equatable {
@@ -86,9 +86,16 @@ struct AidokuSettingItem: Decodable, Identifiable {
 
     /// P3 只接 basic 登录：method 缺省按 basic 处理（老源的
     /// login 项不写 method），web/oauth 等明确声明的其他方式
-    /// 不冒充 basic 表单，仍占位（web 是 P5）。
+    /// 不冒充 basic 表单；web 走 P5 网页登录行。
     var isBasicLogin: Bool {
         type == "login" && (method == nil || method == "basic")
+    }
+
+    /// web 登录（P5）：method 明确声明 "web"，设置页弹
+    /// WebView 打开登录页（url 字段，缺省用源 baseURL），
+    /// cookie 回传 handle_web_login。
+    var isWebLogin: Bool {
+        type == "login" && method == "web"
     }
 
     /// 递归摊平（含容器自身，注入默认值时只取带 key 的叶子）。
