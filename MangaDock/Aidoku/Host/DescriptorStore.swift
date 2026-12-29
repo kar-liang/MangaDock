@@ -16,6 +16,10 @@ enum AidokuDescriptor {
     case request(AidokuHostRequest)
     case element(Element, baseURL: String)
     case elementList([Element], baseURL: String)
+    /// js.context_create 的独立 JS 上下文（P4）。进同一张表是
+    /// 为了让 guest 的 std.destroy（JsContext 的 Drop）直接释放
+    /// 它，不需要另维护一张表和 destroy 钩子。
+    case jsContext(AidokuJSContext)
 }
 
 /// 宿主侧的 HTTP 请求对象。net.init 创建，set_url/set_header 填充，
@@ -74,6 +78,11 @@ final class DescriptorStore {
 
     func request(_ id: Int32) -> AidokuHostRequest? {
         if case .request(let request) = objects[id] { return request }
+        return nil
+    }
+
+    func jsContext(_ id: Int32) -> AidokuJSContext? {
+        if case .jsContext(let context) = objects[id] { return context }
         return nil
     }
 }

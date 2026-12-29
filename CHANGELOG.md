@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.52 (build 188)
+
+- MIWU 二期 P4（爱芮）：JavaScriptCore 宿主（js.context_create/context_eval 实做，webview 仍为错误桩）。
+
 ## 3.51 (build 187)
 
 - MIWU 二期 P3（爱芮）：图源 basic 登录（设置页登录表单、密码进 Keychain、失效重登、登出清键）。

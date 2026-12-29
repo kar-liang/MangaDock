@@ -6,7 +6,9 @@ import SwiftSoup
 // 包子漫画用到的 import，语义与错误码照探针（probe.py）实现，
 // 探针已用真实 .aix + 真实站点验证过。注册表是数据驱动的。
 // 二期 P2 补齐 MIWU 40 个 import 的注册：net/html/std/env 实做，
-// js 6 个先注册错误桩（P4/P5 再实做），缺注册会实例化失败。
+// js 6 个先注册错误桩，缺注册会实例化失败。P4 实做其中
+// context_create/context_eval（见 HostJS.swift），webview 4 个
+// 保持错误桩（P5，CF 路线未定前不碰）。
 //
 // 所有 import 都在源的串行 WASM 队列线程上执行；net.send 在这里
 // 同步等 URLSession 完成（信号量），所以绝不能在主线程调 WASM。
@@ -52,8 +54,8 @@ enum AidokuImportID: Int32 {
     case htmlData
     case htmlHasClass
     case htmlSetText
-    // js 是 P4/P5 的范围，P2 只注册错误桩保证 MIWU 能实例化，
-    // 源真调到时返回明确错误码并记日志，不假装成功。
+    // js 是 P4/P5 的范围，P2 只注册错误桩保证 MIWU 能实例化；
+    // P4 实做 context_create/context_eval，webview 4 个仍是桩。
     case jsContextCreate
     case jsContextEval
     case jsWebViewCreate
@@ -515,13 +517,25 @@ final class AidokuHostContext {
             } catch {
                 return -4
             }
-        case .jsContextCreate, .jsContextEval, .jsWebViewCreate,
-             .jsWebViewLoad, .jsWebViewEval, .jsWebViewGetCookies:
-            // P4/P5 范围：明确错误码桩。源若在列表/搜索路径上
-            // 真调 js，会在这里拿到 -1 并走自己的错误分支，
-            // 日志里能一眼看出卡在 js 未实现。
+        case .jsContextCreate:
+            guard let context = AidokuJSContext() else {
+                AppLog.warn(.aidoku,
+                            "[\(sourceID)] js.context_create 创建失败")
+                return -1
+            }
+            // descriptor 表满时 put 返回 -1，guest 的 JsContext
+            // 不检查 create 结果，后续 eval 会拿到 -2，正好闭环。
+            return descriptors.put(.jsContext(context))
+        case .jsContextEval:
+            return jsContextEval(rid: arg(0), ptr: arg(1),
+                                 length: arg(2), memory: memory)
+        case .jsWebViewCreate, .jsWebViewLoad,
+             .jsWebViewEval, .jsWebViewGetCookies:
+            // P5 范围：明确错误码桩（-1 MissingResult）。源若真调
+            // webview，会在这里拿到 -1 并走自己的错误分支，
+            // 日志里能一眼看出卡在 webview 未实现。
             AppLog.warn(.aidoku,
-                        "[\(sourceID)] js import 尚未实现（P4/P5）：\(id.name)")
+                        "[\(sourceID)] js import 尚未实现（P5）：\(id.name)")
             return -1
         }
     }
@@ -643,6 +657,34 @@ final class AidokuHostContext {
         }
         group.wait()
         return codes.first { $0 != 0 } ?? 0
+    }
+
+    /// js.context_eval：同步求值，返回结果字符串描述符
+    /// （裸 UTF-8，guest read_string_and_destroy 读走）。
+    /// 错误码走 js 族 JsError：脚本越界/非 UTF-8/超限 -3
+    /// InvalidString，rid 不存在或不是 JS 上下文 -2
+    /// InvalidContext，求值抛异常/结果不可转字符串 -1
+    /// MissingResult。校验顺序（先字符串后上下文）与
+    /// aidoku-rs test-runner 参考实现一致。
+    /// 注意不能用 GuestMemory.readString：它是 lossy 解码，
+    /// 无效 UTF-8 会被替换成 U+FFFD 而不是报错。
+    private func jsContextEval(rid: Int32, ptr: Int32, length: Int32,
+                               memory: GuestMemory) -> Int32 {
+        guard length >= 0,
+              length <= Int32(AidokuJSContext.maxScriptBytes),
+              let data = memory.read(ptr: ptr, length: length),
+              let script = String(bytes: data, encoding: .utf8)
+        else { return -3 }
+        guard let context = descriptors.jsContext(rid) else {
+            return -2
+        }
+        guard let result = context.evaluate(script) else {
+            let detail = context.lastExceptionMessage ?? "未知异常"
+            AppLog.warn(.aidoku,
+                        "[\(sourceID)] js.context_eval 失败：\(detail)")
+            return -1
+        }
+        return descriptors.put(.buffer(Data(result.utf8)))
     }
 
     private func firstElement(rid: Int32) -> Element? {
