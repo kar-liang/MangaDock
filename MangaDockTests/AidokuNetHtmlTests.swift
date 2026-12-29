@@ -105,10 +105,11 @@ final class AidokuNetHtmlTests: XCTestCase {
         XCTAssertEqual(AidokuImportID.defaultsSet.rawValue, 25)
     }
 
-    func testJSImportsAreExplicitErrorStubs() {
+    func testWebViewImportsAreExplicitErrorStubs() {
+        // P4 已实做 context_create/context_eval（见 AidokuJSTests），
+        // webview 4 个保持错误桩到 P5。
         let harness = Harness()
-        for id in [AidokuImportID.jsContextCreate, .jsContextEval,
-                   .jsWebViewCreate, .jsWebViewLoad,
+        for id in [AidokuImportID.jsWebViewCreate, .jsWebViewLoad,
                    .jsWebViewEval, .jsWebViewGetCookies] {
             XCTAssertEqual(harness.callInt(id, [0, 0, 0]), -1,
                            "\(id.name) 应返回明确错误码桩")
