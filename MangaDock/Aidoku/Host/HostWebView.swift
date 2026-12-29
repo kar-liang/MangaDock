@@ -311,7 +311,8 @@ final class AidokuWebViewBridge {
     /// 返回 false。forcePresent 用于 web 登录：直接呈现，
     /// 用户点「完成」或取消才返回。
     func loadBlocking(request: URLRequest,
-                      forcePresent: Bool = false) -> Bool {
+                      forcePresent: Bool = false,
+                      knownChallenge: Bool = false) -> Bool {
         guard !Thread.isMainThread else {
             AppLog.error(.aidoku,
                          "[\(sourceID)] webview_load 在主线程被调用，已拒绝")
@@ -321,7 +322,8 @@ final class AidokuWebViewBridge {
         var succeeded = false
         DispatchQueue.main.async {
             self.loadOnMain(request: request,
-                            forcePresent: forcePresent) { result in
+                            forcePresent: forcePresent,
+                            knownChallenge: knownChallenge) { result in
                 succeeded = result
                 semaphore.signal()
             }
@@ -432,8 +434,17 @@ final class AidokuWebViewBridge {
 
     private func loadOnMain(request: URLRequest,
                             forcePresent: Bool,
+                            knownChallenge: Bool = false,
                             completion: @escaping (Bool) -> Void) {
         let view = ensureWebView()
+        if knownChallenge {
+            // net 已确认挑战页：直接呈现等过验证，不再靠
+            // 后台 DOM 检测（didFinish 可能落在中间页误判）。
+            present(view: view, request: request,
+                    waitForClearance: true,
+                    completion: completion)
+            return
+        }
         if forcePresent {
             present(view: view, request: request,
                     waitForClearance: false,

@@ -915,7 +915,8 @@ final class AidokuHostContext {
             var pageRequest = URLRequest(url: url)
             pageRequest.setValue(Self.userAgent,
                                  forHTTPHeaderField: "User-Agent")
-            resolved = bridge.loadBlocking(request: pageRequest)
+            resolved = bridge.loadBlocking(request: pageRequest,
+                                           knownChallenge: true)
             if resolved {
                 syncCookies(bridge.cookiesBlocking())
                 challengeCancelledAt[host] = nil
