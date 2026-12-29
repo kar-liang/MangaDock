@@ -762,13 +762,6 @@ final class AidokuHostContext {
                 }
             }
         }
-        // UA 强制与 WebView 一致：cf_clearance 绑 UA，源自设
-        // 的 UA 若与过验证时不同，回灌的 cookie 照样被拦。
-        urlRequest.setValue(Self.userAgent,
-                            forHTTPHeaderField: "User-Agent")
-        // UA 强制与 net/WebView 一致（cf_clearance 绑 UA）。
-        urlRequest.setValue(Self.userAgent,
-                            forHTTPHeaderField: "User-Agent")
         guard bridge.loadBlocking(request: urlRequest) else {
             return -1
         }
@@ -958,6 +951,29 @@ final class AidokuHostContext {
             urlRequest.setValue(
                 "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
                 forHTTPHeaderField: "Accept")
+        }
+        // cf_clearance 绑定 UA 且回灌走手动 Cookie 头：
+        // 强制宿主 UA + 注入回灌 cookie，并关掉系统 cookie
+        // 处理防 URLSession 覆盖手动头。
+        urlRequest.setValue(
+            Self.userAgent, forHTTPHeaderField: "User-Agent")
+        if let host = url.host {
+            manualCookiesLock.lock()
+            let header = AidokuWebViewBridge.cookieHeader(
+                manualCookies, forHost: host)
+            manualCookiesLock.unlock()
+            if let header {
+                urlRequest.httpShouldHandleCookies = false
+                if let existing = urlRequest.value(
+                    forHTTPHeaderField: "Cookie") {
+                    urlRequest.setValue(
+                        existing + "; " + header,
+                        forHTTPHeaderField: "Cookie")
+                } else {
+                    urlRequest.setValue(
+                        header, forHTTPHeaderField: "Cookie")
+                }
+            }
         }
 
         let semaphore = DispatchSemaphore(value: 0)

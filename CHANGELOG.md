@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.58 (build 194)
+
+- CF 修复：手动 Cookie 头与强制 UA 真正落到 net.send 发送路径（此前误落 webview_load）。
+
 ## 3.57 (build 193)
 
 - CF 修复：net 已确认挑战时直接呈现验证窗等过验证，不再后台 DOM 检测误判秒关。
