@@ -85,10 +85,11 @@ struct AidokuCookieRecord: Equatable {
             .domain: domain,
             .path: path.isEmpty ? "/" : path,
         ]
-        if let expiresDate {
-            properties[.expires] = Date(
-                timeIntervalSince1970: TimeInterval(expiresDate))
-        }
+        // 无过期时间的 session cookie 在独立 HTTPCookieStorage
+        // 里存不回（CI 实测 cookies(for:) 为空），给默认一年。
+        properties[.expires] = Date(
+            timeIntervalSince1970: TimeInterval(
+                expiresDate ?? 1_893_456_000))
         if isSecure {
             properties[.secure] = "TRUE"
         }
