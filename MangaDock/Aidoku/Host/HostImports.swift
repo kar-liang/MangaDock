@@ -734,6 +734,10 @@ final class AidokuHostContext {
         for (key, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: key)
         }
+        // cf_clearance 绑定 UA：WebView 用宿主 UA 过验证，
+        // net 请求必须同 UA，源自设的 UA 一律覆盖。
+        urlRequest.setValue(
+            Self.userAgent, forHTTPHeaderField: "User-Agent")
         if let host = url.host {
             manualCookiesLock.lock()
             let header = AidokuWebViewBridge.cookieHeader(

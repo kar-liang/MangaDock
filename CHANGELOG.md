@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.54 (build 190)
+
+- CF 修复：net 请求强制宿主 UA，与 WebView 过验证 UA 一致（cf_clearance 绑定 UA，源自设桌面 UA 导致回灌失效）。
+
 ## 3.53 (build 189)
 
 - MIWU 二期 P5（爱芮）：WebView 宿主与 CF 验证（命中挑战自动弹验证、cookie 回灌重试、web 登录流）。
