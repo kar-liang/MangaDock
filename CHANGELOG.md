@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.60 (build 196)
+
+- CF 兜底二段：WebView fetch 仍 403 时整页导航加载取 DOM（详情页章节）。
+
 ## 3.59 (build 195)
 
 - CF 兜底：clearance 回灌仍被拦时改在已过验证的 WebView 内 fetch 原请求。

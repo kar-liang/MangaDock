@@ -939,9 +939,24 @@ final class AidokuHostContext {
             let bodyText = request.body.flatMap {
                 String(data: $0, encoding: .utf8)
             }
-            if let (status, text) = bridge.fetchBlocking(
+            var fetched = bridge.fetchBlocking(
                 url: urlString, method: request.method,
-                headers: headers, body: bodyText) {
+                headers: headers, body: bodyText)
+            if fetched?.0 == 403, request.method == "GET",
+               let pageURL = URL(string: urlString) {
+                // fetch 被单独拦（详情页实测 208 字节 403）：
+                // 改整页导航加载后取 DOM。
+                var pageRequest = URLRequest(url: pageURL)
+                pageRequest.setValue(
+                    Self.userAgent, forHTTPHeaderField: "User-Agent")
+                if bridge.loadBlocking(request: pageRequest),
+                   let html = bridge.evalBlocking(
+                       script: "document.documentElement.outerHTML"),
+                   html.count > 1000 {
+                    fetched = (200, html)
+                }
+            }
+            if let (status, text) = fetched {
                 AppLog.breadcrumb(
                     .aidoku,
                     "[\(sourceID)] WebView fetch 兜底 "
