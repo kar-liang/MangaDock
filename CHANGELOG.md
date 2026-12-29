@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.62 (build 198)
+
+- 图片请求只带 UA 不带 cookie，修 3.61 登录回归。
+
 ## 3.61 (build 197)
 
 - 封面/图片请求带宿主 UA 与回灌 cookie；WebView fetch 串行化防分类并发干扰。

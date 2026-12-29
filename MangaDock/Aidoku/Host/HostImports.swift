@@ -1087,16 +1087,6 @@ final class AidokuHostContext {
         var request = urlRequest
         request.setValue(
             Self.userAgent, forHTTPHeaderField: "User-Agent")
-        if let host = request.url?.host {
-            manualCookiesLock.lock()
-            let header = AidokuWebViewBridge.cookieHeader(
-                manualCookies, forHost: host)
-            manualCookiesLock.unlock()
-            if let header {
-                request.httpShouldHandleCookies = false
-                request.setValue(header, forHTTPHeaderField: "Cookie")
-            }
-        }
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
