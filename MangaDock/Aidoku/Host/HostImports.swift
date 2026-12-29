@@ -809,6 +809,10 @@ final class AidokuHostContext {
 
     /// 把外部（web 登录页）拿到的 cookie 回灌进本源 session。
     func syncCookies(_ records: [AidokuCookieRecord]) {
+        AppLog.breadcrumb(
+            .aidoku,
+            "[\(sourceID)] cookie 回灌 \(records.count) 个："
+                + records.map { $0.name }.joined(separator: ","))
         AidokuWebViewBridge.syncCookies(records, into: cookieStorage)
         manualCookiesLock.lock()
         for record in records {

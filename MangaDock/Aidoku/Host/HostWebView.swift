@@ -186,7 +186,7 @@ enum AidokuCloudflareDetector {
         document.documentElement.outerHTML.slice(0,65536).toLowerCase():'';\
         var m=['challenge-platform','cf-chl','__cf_chl',\
         'cdn-cgi/challenge','just a moment','attention required',\
-        'checking your browser'];\
+        'checking your browser','请完成验证'];\
         for(var i=0;i<m.length;i++){if(h.indexOf(m[i])>=0)return '1';}\
         return '0';})()
         """

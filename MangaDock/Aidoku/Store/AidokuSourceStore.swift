@@ -28,6 +28,11 @@ final class AidokuSourceStore: ObservableObject {
     static let shared = AidokuSourceStore()
     static let defaultListURLString =
         "https://aidoku-community.github.io/sources/index.min.json"
+    /// 内置源列表（Yuan 定）：添加图源页一键切换。
+    static let builtinLists: [(name: String, url: String)] = [
+        ("社区列表", defaultListURLString),
+        ("MIWU", "https://raw.githubusercontent.com/kar-liang/MangaDock/main/aidoku-sources/index.json"),
+    ]
 
     @Published private(set) var installed: [InstalledAidokuSource] = []
     @Published private(set) var shelf: [AidokuShelfEntry] = []

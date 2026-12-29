@@ -126,6 +126,29 @@ struct AidokuCatalogView: View {
     private var listURLSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    ForEach(AidokuSourceStore.builtinLists,
+                            id: \.url) { item in
+                        Button {
+                            listURLString = item.url
+                            Task { await load() }
+                        } label: {
+                            Text(item.name)
+                                .font(.subheadline.weight(
+                                    listURLString == item.url
+                                        ? .semibold : .regular))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(
+                                    listURLString == item.url
+                                        ? Color.accentColor.opacity(0.18)
+                                        : Color(.tertiarySystemFill),
+                                    in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
                 TextField("源列表地址", text: $listURLString)
                     .font(.footnote)
                     .keyboardType(.URL)
@@ -153,7 +176,7 @@ struct AidokuCatalogView: View {
         } header: {
             Text("源列表")
         } footer: {
-            Text("默认是 Aidoku 社区源列表，也可以换成其他列表地址。")
+            Text("内置社区列表与 MIWU 列表，也可以换成其他列表地址。")
         }
     }
 
