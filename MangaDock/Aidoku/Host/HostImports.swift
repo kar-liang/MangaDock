@@ -1084,7 +1084,20 @@ final class AidokuHostContext {
     /// 宿主自己发的请求（封面、图片下载）也走这个 session，
     /// 共享 cookie 与 UA；async 版，不阻塞。
     func fetchData(_ urlRequest: URLRequest) async throws -> Data {
-        let (data, response) = try await session.data(for: urlRequest)
+        var request = urlRequest
+        request.setValue(
+            Self.userAgent, forHTTPHeaderField: "User-Agent")
+        if let host = request.url?.host {
+            manualCookiesLock.lock()
+            let header = AidokuWebViewBridge.cookieHeader(
+                manualCookies, forHost: host)
+            manualCookiesLock.unlock()
+            if let header {
+                request.httpShouldHandleCookies = false
+                request.setValue(header, forHTTPHeaderField: "Cookie")
+            }
+        }
+        let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             throw AidokuError.network("HTTP \(http.statusCode)")

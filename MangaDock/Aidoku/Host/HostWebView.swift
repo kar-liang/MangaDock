@@ -341,11 +341,16 @@ final class AidokuWebViewBridge {
     /// 在已过验证的 WebView 内用 fetch 发请求（同源 cookie
     /// 自动带上）。cf_clearance 回灌 URLSession 仍被拦时
     /// （TLS 指纹差异），靠这条兜底。返回 (状态码, 正文)。
+    private static let fetchLock = NSLock()
+
     func fetchBlocking(
         url: String, method: String,
         headers: [String: String], body: String?
     ) -> (Int, String)? {
         guard !Thread.isMainThread else { return nil }
+        // 同一 WebView 并发 fetch/导航会互相干扰，串行化。
+        Self.fetchLock.lock()
+        defer { Self.fetchLock.unlock() }
         let semaphore = DispatchSemaphore(value: 0)
         var result: (Int, String)?
         DispatchQueue.main.async {

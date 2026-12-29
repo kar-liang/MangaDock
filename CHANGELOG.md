@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.61 (build 197)
+
+- 封面/图片请求带宿主 UA 与回灌 cookie；WebView fetch 串行化防分类并发干扰。
+
 ## 3.60 (build 196)
 
 - CF 兜底二段：WebView fetch 仍 403 时整页导航加载取 DOM（详情页章节）。
