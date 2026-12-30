@@ -12,6 +12,18 @@
       ],
       "baseURL": "https://miwumh.com",
       "minAppVersion": "0.7.1"
+    },
+    {
+      "id": "zh.baozimh",
+      "name": "包子漫畫(新)",
+      "version": 1,
+      "iconURL": "zh.baozimh.png",
+      "downloadURL": "zh.baozimh-v1.aix",
+      "languages": [
+        "zh"
+      ],
+      "baseURL": "https://www.baozimh.com",
+      "minAppVersion": "0.7.1"
     }
   ]
 }
