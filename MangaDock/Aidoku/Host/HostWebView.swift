@@ -148,6 +148,8 @@ enum AidokuCloudflareDetector {
         "__cf_chl",
         "cdn-cgi/challenge",
         "请完成验证",
+        "__gatekeeper",
+        "challenge_required",
     ]
     /// 弱标记：只在 403/503 时算，防正常页文字误判。
     static let weakMarkers = [
@@ -186,7 +188,7 @@ enum AidokuCloudflareDetector {
         document.documentElement.outerHTML.slice(0,65536).toLowerCase():'';\
         var m=['challenge-platform','cf-chl','__cf_chl',\
         'cdn-cgi/challenge','just a moment','attention required',\
-        'checking your browser','请完成验证'];\
+        'checking your browser','请完成验证','__gatekeeper','challenge_required'];\
         for(var i=0;i<m.length;i++){if(h.indexOf(m[i])>=0)return '1';}\
         return '0';})()
         """

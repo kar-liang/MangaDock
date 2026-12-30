@@ -1062,6 +1062,25 @@ final class AidokuHostContext {
         } else {
             request.finalURL = urlString
         }
+        // 登录等响应下发的 Set-Cookie 手动收进 manualCookies：
+        // httpShouldHandleCookies=false 时系统不存，不收登录态就丢。
+        if let http = resultResponse as? HTTPURLResponse,
+           let fields = http.allHeaderFields as? [String: String] {
+            let cookies = HTTPCookie.cookies(
+                withResponseHeaderFields: fields, for: url)
+            if !cookies.isEmpty {
+                syncCookies(cookies.map {
+                    AidokuCookieRecord(
+                        name: $0.name, value: $0.value,
+                        expiresDate: $0.expiresDate.map {
+                            Int64($0.timeIntervalSince1970)
+                        },
+                        domain: $0.domain, path: $0.path,
+                        isSecure: $0.isSecure,
+                        isHTTPOnly: $0.isHTTPOnly)
+                })
+            }
+        }
         // 诊断：状态码 + 跳转后最终地址 + 小响应预览。
         // 包子阅读页曾拿到 24 字节拦截响应，只看字节数定位不了。
         var detail = "[\(sourceID)] net.send 返回 \(data.count) 字节"

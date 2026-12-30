@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.73 (build 209)
+
+- 挑战检测加 gatekeeper 标记（包子漫畫验证窗）；登录响应 Set-Cookie 手动收存，修已登录仍提示未登录。
+
 ## 3.72 (build 208)
 
 - 移除 P6（home/动态设置/deep link/image_request），保留 CBZ 下载/隐私空间/不自动进书架/缓存/重置验证状态。
