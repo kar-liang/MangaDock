@@ -53,6 +53,12 @@ final class AidokuSourceStore: ObservableObject {
     // MARK: 源列表与安装
 
     func fetchIndex(listURL: URL) async throws -> [AidokuIndexEntry] {
+        let cacheKey = "index|\(listURL.absoluteString)"
+        if let cached = AidokuDataCache.shared.read(
+            Data.self, key: cacheKey, maxAge: 3600),
+           let parsed = try? AidokuSourceIndex.parse(cached) {
+            return parsed.sources
+        }
         var request = URLRequest(url: listURL)
         request.timeoutInterval = 30
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -60,6 +66,7 @@ final class AidokuSourceStore: ObservableObject {
            !(200..<300).contains(http.statusCode) {
             throw AidokuError.network("源列表 HTTP \(http.statusCode)")
         }
+        AidokuDataCache.shared.write(data, key: cacheKey)
         return try AidokuSourceIndex.parse(data).sources
     }
 

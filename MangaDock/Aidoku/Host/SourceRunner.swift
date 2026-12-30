@@ -284,13 +284,31 @@ final class AidokuSourceRunner {
     /// 首页布局（get_home）。源没实现 Home trait 返回 nil，
     /// UI 显示未提供首页，不报错。
     func home() async throws -> AidokuHomeLayout? {
+        let cacheKey = "home|\(sourceID)"
+        if let cached = AidokuDataCache.shared.read(
+            Data.self, key: cacheKey, maxAge: 600) {
+            var reader = PostcardReader(cached)
+            if let layout = try? AidokuHomeLayout
+                .postcardDecoded(from: &reader) {
+                return layout
+            }
+        }
         do {
             return try await run { runner in
                 let data = try runner.callExport("get_home", args: [])
+                AidokuDataCache.shared.write(data, key: cacheKey)
                 var reader = PostcardReader(data)
                 return try AidokuHomeLayout.postcardDecoded(from: &reader)
             }
         } catch {
+            if let stale = AidokuDataCache.shared.readStale(
+                Data.self, key: cacheKey) {
+                var reader = PostcardReader(stale)
+                if let layout = try? AidokuHomeLayout
+                    .postcardDecoded(from: &reader) {
+                    return layout
+                }
+            }
             if Self.isUnimplementedExport("get_home", error: error) {
                 return nil
             }
@@ -301,14 +319,32 @@ final class AidokuSourceRunner {
     /// 动态设置（get_settings）。源没实现 DynamicSettings
     /// 返回 nil，设置页只显示静态 settings.json。
     func dynamicSettings() async throws -> [AidokuSettingItem]? {
+        let cacheKey = "settings|\(sourceID)"
+        if let cached = AidokuDataCache.shared.read(
+            Data.self, key: cacheKey, maxAge: 600) {
+            var reader = PostcardReader(cached)
+            if let items = try? AidokuSettingItem
+                .dynamicListDecoded(from: &reader) {
+                return items
+            }
+        }
         do {
             return try await run { runner in
                 let data = try runner.callExport("get_settings", args: [])
+                AidokuDataCache.shared.write(data, key: cacheKey)
                 var reader = PostcardReader(data)
                 return try AidokuSettingItem.dynamicListDecoded(
                     from: &reader)
             }
         } catch {
+            if let stale = AidokuDataCache.shared.readStale(
+                Data.self, key: cacheKey) {
+                var reader = PostcardReader(stale)
+                if let items = try? AidokuSettingItem
+                    .dynamicListDecoded(from: &reader) {
+                    return items
+                }
+            }
             if Self.isUnimplementedExport("get_settings", error: error) {
                 return nil
             }
