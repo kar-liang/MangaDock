@@ -25,6 +25,7 @@ final class AidokuSourceRunner {
     private var wasmBytes: UnsafeMutablePointer<UInt8>?
     private var wasmByteCount = 0
     private var loadError: Error?
+    private var imageRequestUnsupported = false
 
     /// 图片缓存全局共享（内存+磁盘），不随 runner 重建丢失。
     private let imageCache = AidokuImageCache.shared
@@ -469,7 +470,18 @@ final class AidokuSourceRunner {
     private func imageRequest(urlString: String,
                               context pageContext: [String: String]?)
         async throws -> URLRequest {
-        try await run { runner in
+        if imageRequestUnsupported {
+            guard let url = URL(string: urlString) else {
+                throw AidokuError.network("图片地址无效")
+            }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 30
+            if let base = baseURLString {
+                request.setValue(base, forHTTPHeaderField: "Referer")
+            }
+            return request
+        }
+        return try await run { runner in
             var writer = PostcardWriter()
             writer.string(urlString)
             let urlRID = runner.context.descriptors.put(.buffer(writer.data))
@@ -524,6 +536,7 @@ final class AidokuSourceRunner {
                 }
                 return request
             } catch {
+                runner.imageRequestUnsupported = true
                 // 源没实现 get_image_request（导出不存在）时直连兜底；
                 // 其他错误也兜底一次，图片能出来比严格报错重要。
                 AppLog.warn(.aidoku,
