@@ -85,7 +85,7 @@ struct SettingsHomeView: View {
                 Self.clearAllData()
             }
         } message: {
-            Text("书架、图源、登录、缓存与全部设置都会删除，无法恢复。清除后请杀掉 App 重新打开。")
+            Text("书架、图源、登录、缓存与全部设置都会删除，无法恢复。清除后 App 会自动退出，重新打开即可。")
         }
         .navigationTitle("设置")
         .libraryNavigation()
@@ -511,5 +511,9 @@ extension SettingsHomeView {
         ]
         SecItemDelete(query as CFDictionary)
         AppLog.info(.app, "已清除所有数据")
+        // 内存里的 store 还持有旧数据，退出进程防回写。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            exit(0)
+        }
     }
 }

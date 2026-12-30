@@ -388,6 +388,43 @@ final class AidokuWebViewBridge {
         return result
     }
 
+    /// WebView 内 fetch 二进制（封面/页图），base64 回传。
+    func fetchDataBlocking(url: String) -> Data? {
+        guard !Thread.isMainThread else { return nil }
+        Self.fetchLock.lock()
+        defer { Self.fetchLock.unlock() }
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: Data?
+        DispatchQueue.main.async {
+            let view = self.ensureWebView()
+            let script = """
+            const r = await fetch(url, {credentials: 'include'});
+            if (!r.ok) return null;
+            const buf = new Uint8Array(await r.arrayBuffer());
+            let bin = '';
+            for (let i = 0; i < buf.length; i += 32768) {
+                bin += String.fromCharCode.apply(
+                    null, buf.subarray(i, i + 32768));
+            }
+            return btoa(bin);
+            """
+            view.callAsyncJavaScript(
+                script, arguments: ["url": url],
+                in: nil, in: .page
+            ) { outcome in
+                if case .success(let value) = outcome,
+                   let b64 = value as? String {
+                    result = Data(base64Encoded: b64)
+                }
+                semaphore.signal()
+            }
+        }
+        if semaphore.wait(timeout: .now() + 60) == .timedOut {
+            return nil
+        }
+        return result
+    }
+
     /// 页面内执行 JS 并阻塞取结果字符串；失败返回 nil。
     func evalBlocking(script: String) -> String? {
         guard !Thread.isMainThread else { return nil }

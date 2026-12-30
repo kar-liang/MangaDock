@@ -1101,12 +1101,27 @@ final class AidokuHostContext {
                 request.setValue(header, forHTTPHeaderField: "Cookie")
             }
         }
-        let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse,
-           !(200..<300).contains(http.statusCode) {
-            throw AidokuError.network("HTTP \(http.statusCode)")
+        do {
+            let (data, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                throw AidokuError.network("HTTP \(http.statusCode)")
+            }
+            return data
+        } catch {
+            // 图片被 CF 拦时走已过验证的 WebView fetch 兜底。
+            if let url = request.url {
+                let bridge = challengeBridge ?? AidokuWebViewBridge(
+                    sourceID: sourceID, userAgent: Self.userAgent)
+                challengeBridge = bridge
+                if let data = await Task.detached {
+                    bridge.fetchDataBlocking(url: url.absoluteString)
+                }.value, !data.isEmpty {
+                    return data
+                }
+            }
+            throw error
         }
-        return data
     }
 }
 

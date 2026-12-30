@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.64 (build 200)
+
+- 图片被拦时 WebView fetch 兜底；清除所有数据后自动退出防回写。
+
 ## 3.63 (build 199)
 
 - 图片只带 cf_clearance cookie（封面与登录兼得）；设置新增清除所有数据。
