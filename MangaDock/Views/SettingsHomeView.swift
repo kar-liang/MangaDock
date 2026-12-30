@@ -286,6 +286,8 @@ struct StorageSettingsView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var downloads = DownloadStore.shared
     @ObservedObject private var reads = ReadStateStore.shared
+    @ObservedObject private var aidokuDownloads =
+        AidokuDownloadStore.shared
 
     @State private var cacheSize = ""
     @State private var confirmClearCache = false
@@ -325,6 +327,18 @@ struct StorageSettingsView: View {
                     downloads.removeAll()
                 }
                 .disabled(downloads.records.isEmpty)
+                HStack {
+                    Text("图源已下载章节")
+                    Spacer()
+                    Text(aidokuDownloads.downloaded.isEmpty
+                         ? "无"
+                         : "\(aidokuDownloads.downloaded.count) 章 · \(ByteCountFormatter.string(fromByteCount: aidokuDownloads.totalBytes, countStyle: .file))")
+                        .foregroundColor(.secondary)
+                }
+                Button("删除所有图源下载", role: .destructive) {
+                    aidokuDownloads.removeAll()
+                }
+                .disabled(aidokuDownloads.downloaded.isEmpty)
             } header: {
                 Text("离线下载")
             } footer: {

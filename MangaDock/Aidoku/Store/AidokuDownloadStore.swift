@@ -127,6 +127,28 @@ final class AidokuDownloadStore: ObservableObject {
         }
     }
 
+    /// 已下载总占用（字节）。
+    var totalBytes: Int64 {
+        var total: Int64 = 0
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(
+            at: root, includingPropertiesForKeys: [.fileSizeKey]) {
+            for case let file as URL in enumerator {
+                total += Int64(
+                    (try? file.resourceValues(
+                        forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+        }
+        return total
+    }
+
+    func removeAll() {
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: true)
+        downloaded = []
+    }
+
     func delete(sourceID: String, mangaKey: String, chapterKey: String) {
         let key = Self.key(sourceID: sourceID, mangaKey: mangaKey,
                            chapterKey: chapterKey)

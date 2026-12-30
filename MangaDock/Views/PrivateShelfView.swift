@@ -3,6 +3,7 @@ import SwiftUI
 /// FaceID/passcode-gated grid of hidden comics.
 struct PrivateShelfView: View {
     @ObservedObject private var privacy = PrivacyStore.shared
+    @ObservedObject private var aidoku = AidokuSourceStore.shared
 
     @State private var failed = false
 
@@ -10,7 +11,8 @@ struct PrivateShelfView: View {
         Group {
             if privacy.unlocked {
                 ScrollView {
-                    if privacy.entries.isEmpty {
+                    if privacy.entries.isEmpty
+                        && aidoku.privateShelf.isEmpty {
                         VStack(spacing: 14) {
                             Image(systemName: "lock.open")
                                 .font(.system(size: 40, weight: .light))
@@ -28,6 +30,9 @@ struct PrivateShelfView: View {
                                 if let item = entry.item {
                                     tile(entry: entry, item: item)
                                 }
+                            }
+                            ForEach(aidoku.privateShelf) { entry in
+                                aidokuTile(entry)
                             }
                         }
                         .padding(16)
@@ -140,6 +145,55 @@ struct PrivateShelfView: View {
             // the @ObservedObject update re-renders this view automatically.
         } else {
             failed = true
+        }
+    }
+}
+
+
+extension PrivateShelfView {
+    @ViewBuilder
+    func aidokuTile(_ entry: AidokuShelfEntry) -> some View {
+        let source = aidoku.installed.first { $0.id == entry.sourceID }
+        Group {
+            if let source {
+                NavigationLink {
+                    AidokuMangaView(
+                        source: source,
+                        initialManga: AidokuManga(
+                            key: entry.mangaKey, title: entry.title,
+                            cover: entry.cover))
+                } label: {
+                    aidokuTileLabel(entry)
+                }
+                .buttonStyle(.plain)
+            } else {
+                aidokuTileLabel(entry).opacity(0.55)
+            }
+        }
+        .contextMenu {
+            Button {
+                aidoku.restoreFromPrivate(
+                    sourceID: entry.sourceID, mangaKey: entry.mangaKey)
+            } label: {
+                Label("恢复到书架", systemImage: "arrow.uturn.backward")
+            }
+            Button(role: .destructive) {
+                aidoku.removePrivateEntry(
+                    sourceID: entry.sourceID, mangaKey: entry.mangaKey)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    func aidokuTileLabel(_ entry: AidokuShelfEntry) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AsyncCoverView(runner: nil, cover: entry.cover,
+                           title: entry.title)
+            Text(entry.title)
+                .font(.footnote)
+                .lineLimit(2)
+                .foregroundColor(.primary)
         }
     }
 }

@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.66 (build 202)
+
+- 设置显示图源下载；阅读不自动进书架；图源漫画可进隐私空间。
+
 ## 3.65 (build 201)
 
 - P6：home/动态设置/deep_link/通知/image_request 收尾（爱芮分支合并）。

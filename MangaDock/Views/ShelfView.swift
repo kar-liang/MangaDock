@@ -263,6 +263,12 @@ struct ShelfView: View {
             }
         }
         .contextMenu {
+            Button {
+                aidoku.hideToPrivate(sourceID: entry.sourceID,
+                                     mangaKey: entry.mangaKey)
+            } label: {
+                Label("隐藏进隐私空间", systemImage: "lock")
+            }
             Button(role: .destructive) {
                 aidoku.removeShelfEntry(sourceID: entry.sourceID,
                                         mangaKey: entry.mangaKey)

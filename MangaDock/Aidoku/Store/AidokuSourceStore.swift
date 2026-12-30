@@ -36,6 +36,7 @@ final class AidokuSourceStore: ObservableObject {
 
     @Published private(set) var installed: [InstalledAidokuSource] = []
     @Published private(set) var shelf: [AidokuShelfEntry] = []
+    @Published private(set) var privateShelf: [AidokuShelfEntry] = []
 
     private var runners: [String: AidokuSourceRunner] = [:]
     private var lastProgressSave = Date.distantPast
@@ -45,6 +46,8 @@ final class AidokuSourceStore: ObservableObject {
                                   file: "installed.json") ?? []
         shelf = Self.loadJSON([AidokuShelfEntry].self,
                               file: "shelf.json") ?? []
+        privateShelf = Self.loadJSON([AidokuShelfEntry].self,
+                                     file: "private-shelf.json") ?? []
     }
 
     // MARK: 源列表与安装
@@ -207,8 +210,8 @@ final class AidokuSourceStore: ObservableObject {
         })
     }
 
-    /// 记录阅读进度。没加书架的也记（自动进书架），这样续读入口
-    /// 永远找得到。写盘节流 2 秒，翻页时不会频繁 IO。
+    /// 记录阅读进度。只更新已手动加入书架的条目，不自动进书架
+    /// （Yuan 2026-12-30 定）。写盘节流 2 秒。
     func recordProgress(sourceID: String, manga: AidokuManga,
                         chapter: AidokuChapter, page: Int) {
         if let index = shelf.firstIndex(where: {
@@ -222,13 +225,6 @@ final class AidokuSourceStore: ObservableObject {
             shelf[index].updatedAt = Date()
             let entry = shelf.remove(at: index)
             shelf.insert(entry, at: 0)
-        } else {
-            shelf.insert(AidokuShelfEntry(
-                sourceID: sourceID, mangaKey: manga.key,
-                title: manga.title, cover: manga.cover,
-                chapterKey: chapter.key,
-                chapterTitle: chapter.displayTitle,
-                page: page), at: 0)
         }
         if Date().timeIntervalSince(lastProgressSave) > 2 {
             lastProgressSave = Date()
@@ -240,6 +236,34 @@ final class AidokuSourceStore: ObservableObject {
 
     private func saveInstalled() {
         Self.saveJSON(installed, file: "installed.json")
+    }
+
+    /// 隐藏进隐私空间：从书架移到私密列表。
+    func hideToPrivate(sourceID: String, mangaKey: String) {
+        guard let index = shelf.firstIndex(where: {
+            $0.sourceID == sourceID && $0.mangaKey == mangaKey
+        }) else { return }
+        let entry = shelf.remove(at: index)
+        privateShelf.insert(entry, at: 0)
+        saveShelf()
+        Self.saveJSON(privateShelf, file: "private-shelf.json")
+    }
+
+    func restoreFromPrivate(sourceID: String, mangaKey: String) {
+        guard let index = privateShelf.firstIndex(where: {
+            $0.sourceID == sourceID && $0.mangaKey == mangaKey
+        }) else { return }
+        let entry = privateShelf.remove(at: index)
+        shelf.insert(entry, at: 0)
+        saveShelf()
+        Self.saveJSON(privateShelf, file: "private-shelf.json")
+    }
+
+    func removePrivateEntry(sourceID: String, mangaKey: String) {
+        privateShelf.removeAll(where: {
+            $0.sourceID == sourceID && $0.mangaKey == mangaKey
+        })
+        Self.saveJSON(privateShelf, file: "private-shelf.json")
     }
 
     private func saveShelf() {
