@@ -142,13 +142,14 @@ struct AidokuSourceHomeView: View {
     @ViewBuilder
     private func listingLink(
         for value: AidokuHomeComponentValue) -> some View {
-        let listing: AidokuListing?
-        switch value {
-        case .scroller(_, let found): listing = found
-        case .mangaList(_, _, _, let found): listing = found
-        case .mangaChapterList(_, _, let found): listing = found
-        default: listing = nil
-        }
+        let listing: AidokuListing? = {
+            switch value {
+            case .scroller(_, let found): return found
+            case .mangaList(_, _, _, let found): return found
+            case .mangaChapterList(_, _, let found): return found
+            default: return nil
+            }
+        }()
         if let listing {
             NavigationLink {
                 AidokuListingView(source: source, listing: listing)
