@@ -1,3 +1,4 @@
+import Security
 import SwiftUI
 
 /// Settings root: a menu of categories instead of one long form.
@@ -8,6 +9,7 @@ struct SettingsHomeView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var downloads = DownloadStore.shared
     @ObservedObject private var updater = Updater.shared
+    @State private var showClearAll = false
 
     var body: some View {
         List {
@@ -66,6 +68,24 @@ struct SettingsHomeView: View {
             } header: {
                 Text("其他")
             }
+
+            Section {
+                Button(role: .destructive) {
+                    showClearAll = true
+                } label: {
+                    row(icon: "trash", title: "清除所有数据", detail: nil)
+                }
+            } footer: {
+                Text("删除书架、图源、登录、缓存与全部设置，恢复到首次安装状态。")
+            }
+        }
+        .alert("清除所有数据？", isPresented: $showClearAll) {
+            Button("取消", role: .cancel) {}
+            Button("清除", role: .destructive) {
+                Self.clearAllData()
+            }
+        } message: {
+            Text("书架、图源、登录、缓存与全部设置都会删除，无法恢复。清除后请杀掉 App 重新打开。")
         }
         .navigationTitle("设置")
         .libraryNavigation()
@@ -464,5 +484,32 @@ enum AppVersion {
     static var full: String {
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"
         return "\(short) (\(build))"
+    }
+}
+
+
+extension SettingsHomeView {
+    /// 清除全部本地数据：偏好、沙盒文件、Keychain。
+    static func clearAllData() {
+        if let bundleID = Bundle.main.bundleIdentifier {
+            UserDefaults.standard.removePersistentDomain(
+                forName: bundleID)
+        }
+        let fm = FileManager.default
+        for dir in [FileManager.SearchPathDirectory.applicationSupportDirectory,
+                    .documentDirectory, .cachesDirectory] {
+            guard let url = fm.urls(for: dir, in: .userDomainMask).first,
+                  let items = try? fm.contentsOfDirectory(
+                    at: url, includingPropertiesForKeys: nil)
+            else { continue }
+            for item in items {
+                try? fm.removeItem(at: item)
+            }
+        }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+        ]
+        SecItemDelete(query as CFDictionary)
+        AppLog.info("已清除所有数据", category: "app")
     }
 }

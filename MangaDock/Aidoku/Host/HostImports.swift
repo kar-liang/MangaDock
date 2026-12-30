@@ -1087,6 +1087,20 @@ final class AidokuHostContext {
         var request = urlRequest
         request.setValue(
             Self.userAgent, forHTTPHeaderField: "User-Agent")
+        // 图片只带 cf_clearance 过 CF，不带登录 cookie（3.61 带全量
+        // cookie 把站方会话弄乱、登录 400）。
+        if let host = request.url?.host {
+            manualCookiesLock.lock()
+            let clearance = manualCookies.filter {
+                $0.name == "cf_clearance"
+            }
+            manualCookiesLock.unlock()
+            if let header = AidokuWebViewBridge.cookieHeader(
+                clearance, forHost: host) {
+                request.httpShouldHandleCookies = false
+                request.setValue(header, forHTTPHeaderField: "Cookie")
+            }
+        }
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {

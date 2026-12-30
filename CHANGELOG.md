@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.63 (build 199)
+
+- 图片只带 cf_clearance cookie（封面与登录兼得）；设置新增清除所有数据。
+
 ## 3.62 (build 198)
 
 - 图片请求只带 UA 不带 cookie，修 3.61 登录回归。
