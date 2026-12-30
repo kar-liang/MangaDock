@@ -1,5 +1,13 @@
 # MangaDock 更新日志
 
+## 3.72 (build 208)
+
+- 移除 P6（home/动态设置/deep link/image_request），保留 CBZ 下载/隐私空间/不自动进书架/缓存/重置验证状态。
+
+## 3.71 (build 207)
+
+- 设置新增重置图源验证状态：清 WebView 数据与回灌 cookie，CF 重新验证不用重装。
+
 ## 3.70 (build 206)
 
 - 修 P6 后图源打不开：get_image_request 不存在的源只试一次，后续封面直连不占执行队列。

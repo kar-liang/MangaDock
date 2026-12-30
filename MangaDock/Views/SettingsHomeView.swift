@@ -339,6 +339,16 @@ struct StorageSettingsView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+                Button("重置图源验证状态", role: .destructive) {
+                    Task {
+                        for source in AidokuSourceStore.shared.installed {
+                            await AidokuWebViewBridge
+                                .resetDataStore(sourceID: source.id)
+                            AidokuHostDefaults(sourceID: source.id)
+                                .setValue(nil, forKey: "host.manualCookies")
+                        }
+                    }
+                }
                 Button("删除所有图源下载", role: .destructive) {
                     aidokuDownloads.removeAll()
                 }

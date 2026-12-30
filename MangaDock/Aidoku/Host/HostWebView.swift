@@ -284,6 +284,17 @@ final class AidokuWebViewBridge {
     private var navigationDelegate: AidokuWebViewNavigationDelegate?
     private var presentedController: UIViewController?
 
+    /// 清掉某源的 WebView 数据（CF 验证状态等），下次重新验证。
+    @MainActor
+    static func resetDataStore(sourceID: String) async {
+        let store = WKWebsiteDataStore(
+            forIdentifier: AidokuWebViewDataStoreID
+                .uuid(forSourceID: sourceID))
+        await store.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast)
+    }
+
     init(sourceID: String, userAgent: String) {
         self.sourceID = sourceID
         self.userAgent = userAgent

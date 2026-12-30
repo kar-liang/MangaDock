@@ -25,7 +25,6 @@ final class AidokuSourceRunner {
     private var wasmBytes: UnsafeMutablePointer<UInt8>?
     private var wasmByteCount = 0
     private var loadError: Error?
-    private var imageRequestUnsupported = false
 
     /// 图片缓存全局共享（内存+磁盘），不随 runner 重建丢失。
     private let imageCache = AidokuImageCache.shared
@@ -272,164 +271,6 @@ final class AidokuSourceRunner {
         }
     }
 
-    // MARK: - P6：home / 动态设置 / listing / deep link / 通知
-
-    /// 导出不存在（源没实现对应 trait）时 trap 消息带导出名，
-    /// 与登录流同一判据；其他错误照常抛，不冒充未实现。
-    private static func isUnimplementedExport(
-        _ name: String, error: Error) -> Bool {
-        let lowered = error.localizedDescription.lowercased()
-        return lowered.contains(name) && lowered.contains("not found")
-    }
-
-    /// 首页布局（get_home）。源没实现 Home trait 返回 nil，
-    /// UI 显示未提供首页，不报错。
-    func home() async throws -> AidokuHomeLayout? {
-        let cacheKey = "home|\(sourceID)"
-        if let cached = AidokuDataCache.shared.read(
-            Data.self, key: cacheKey, maxAge: 600) {
-            var reader = PostcardReader(cached)
-            if let layout = try? AidokuHomeLayout
-                .postcardDecoded(from: &reader) {
-                return layout
-            }
-        }
-        do {
-            return try await run { runner in
-                let data = try runner.callExport("get_home", args: [])
-                AidokuDataCache.shared.write(data, key: cacheKey)
-                var reader = PostcardReader(data)
-                return try AidokuHomeLayout.postcardDecoded(from: &reader)
-            }
-        } catch {
-            if let stale = AidokuDataCache.shared.readStale(
-                Data.self, key: cacheKey) {
-                var reader = PostcardReader(stale)
-                if let layout = try? AidokuHomeLayout
-                    .postcardDecoded(from: &reader) {
-                    return layout
-                }
-            }
-            if Self.isUnimplementedExport("get_home", error: error) {
-                return nil
-            }
-            throw error
-        }
-    }
-
-    /// 动态设置（get_settings）。源没实现 DynamicSettings
-    /// 返回 nil，设置页只显示静态 settings.json。
-    func dynamicSettings() async throws -> [AidokuSettingItem]? {
-        let cacheKey = "settings|\(sourceID)"
-        if let cached = AidokuDataCache.shared.read(
-            Data.self, key: cacheKey, maxAge: 600) {
-            var reader = PostcardReader(cached)
-            if let items = try? AidokuSettingItem
-                .dynamicListDecoded(from: &reader) {
-                return items
-            }
-        }
-        do {
-            return try await run { runner in
-                let data = try runner.callExport("get_settings", args: [])
-                AidokuDataCache.shared.write(data, key: cacheKey)
-                var reader = PostcardReader(data)
-                return try AidokuSettingItem.dynamicListDecoded(
-                    from: &reader)
-            }
-        } catch {
-            if let stale = AidokuDataCache.shared.readStale(
-                Data.self, key: cacheKey) {
-                var reader = PostcardReader(stale)
-                if let items = try? AidokuSettingItem
-                    .dynamicListDecoded(from: &reader) {
-                    return items
-                }
-            }
-            if Self.isUnimplementedExport("get_settings", error: error) {
-                return nil
-            }
-            throw error
-        }
-    }
-
-    /// listing 浏览（get_manga_list）：首页组件与 deep link
-    /// 给出的 listing 走这里翻页。
-    func mangaList(listing: AidokuListing, page: Int) async throws
-        -> (entries: [AidokuManga], hasNextPage: Bool) {
-        try await run { runner in
-            let rid = runner.context.descriptors.put(
-                .buffer(listing.postcardEncoded()))
-            defer { runner.context.descriptors.remove(rid) }
-            let data = try runner.callExport(
-                "get_manga_list", args: [rid, Int32(page)])
-            var reader = PostcardReader(data)
-            let count = try reader.varint()
-            guard count <= UInt64(reader.remaining) else {
-                throw AidokuError.message("图源返回数据损坏（列表长度异常）")
-            }
-            var entries: [AidokuManga] = []
-            entries.reserveCapacity(Int(count))
-            for _ in 0..<count {
-                entries.append(try AidokuManga.postcardDecoded(from: &reader))
-            }
-            let hasNext = try reader.boolean()
-            return (entries, hasNext)
-        }
-    }
-
-    /// deep link（handle_deep_link）：url 是 postcard String
-    /// 描述符（宏里 read::<String>，不是裸 UTF-8）。
-    /// 返回 nil = 源不处理这个链接；源没实现 trait 时
-    /// 抛 unsupportedSource 让 UI 明说。
-    func deepLink(url: String) async throws -> AidokuDeepLinkResult? {
-        do {
-            return try await run { runner in
-                var writer = PostcardWriter()
-                writer.string(url)
-                let rid = runner.context.descriptors.put(
-                    .buffer(writer.data))
-                defer { runner.context.descriptors.remove(rid) }
-                let data = try runner.callExport(
-                    "handle_deep_link", args: [rid])
-                var reader = PostcardReader(data)
-                // 返回 Option<DeepLinkResult>：先 Option 标记，
-                // 再三 Option 字段布局
-                guard try reader.boolean() else { return nil }
-                return try AidokuDeepLinkResult.postcardDecoded(
-                    from: &reader)
-            }
-        } catch {
-            if Self.isUnimplementedExport(
-                "handle_deep_link", error: error) {
-                throw AidokuError.unsupportedSource(
-                    "这个图源未实现链接解析（handle_deep_link）")
-            }
-            throw error
-        }
-    }
-
-    /// 设置变更通知（handle_notification）：fire-and-forget，
-    /// 源没实现或处理失败只记日志，不打断设置写回。
-    /// 参数同 deep link，是 postcard String 描述符；
-    /// 宏成功返回 0，不走结果指针协议。
-    func notify(_ notification: String) async {
-        do {
-            try await run { runner in
-                var writer = PostcardWriter()
-                writer.string(notification)
-                let rid = runner.context.descriptors.put(
-                    .buffer(writer.data))
-                defer { runner.context.descriptors.remove(rid) }
-                _ = try runner.callExportRaw(
-                    "handle_notification", args: [rid])
-            }
-        } catch {
-            AppLog.warn(.aidoku,
-                        "[\(sourceID)] handle_notification(\(notification)) 失败：\(error.localizedDescription)")
-        }
-    }
-
     /// 把网页登录/CF 验证拿到的 cookie 回灌进本源 session，
     /// 后续 net 请求自动带上（UA 已统一，见 HostWebView）。
     func syncCookies(_ records: [AidokuCookieRecord]) {
@@ -451,17 +292,20 @@ final class AidokuSourceRunner {
         return data
     }
 
-    /// 封面图片。P6 起与页面图一样先经 get_image_request
-    /// 改写（aidoku-rs 规格：covers/thumbnails/pages 都走它），
-    /// 源没实现时 imageRequest 内部退回直连+Referer，
-    /// 与此前行为一致；下载仍走 fetchData 的 CF 兜底。
+    /// 封面等不需要源改写的图片。
     func fetchCover(urlString: String) async throws -> Data {
         let cacheKey = "cover|" + urlString
         if let hit = imageCache.data(forKey: cacheKey) {
             return hit
         }
-        let request = try await imageRequest(
-            urlString: urlString, context: nil)
+        guard let url = URL(string: urlString) else {
+            throw AidokuError.network("图片地址无效")
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        if let baseURLString {
+            request.setValue(baseURLString, forHTTPHeaderField: "Referer")
+        }
         let data = try await context.fetchData(request)
         imageCache.store(data, forKey: cacheKey)
         return data
@@ -470,18 +314,7 @@ final class AidokuSourceRunner {
     private func imageRequest(urlString: String,
                               context pageContext: [String: String]?)
         async throws -> URLRequest {
-        if imageRequestUnsupported {
-            guard let url = URL(string: urlString) else {
-                throw AidokuError.network("图片地址无效")
-            }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 30
-            if let base = baseURLString {
-                request.setValue(base, forHTTPHeaderField: "Referer")
-            }
-            return request
-        }
-        return try await run { runner in
+        try await run { runner in
             var writer = PostcardWriter()
             writer.string(urlString)
             let urlRID = runner.context.descriptors.put(.buffer(writer.data))
@@ -489,13 +322,11 @@ final class AidokuSourceRunner {
 
             var contextRID: Int32 = -1
             if let pageContext {
-                // HashMap 编码按 key 排序，保证同一 context
-                // 字节确定（字典遍历顺序不稳定）
                 var mapWriter = PostcardWriter()
                 mapWriter.varint(UInt64(pageContext.count))
-                for key in pageContext.keys.sorted() {
+                for (key, value) in pageContext {
                     mapWriter.string(key)
-                    mapWriter.string(pageContext[key] ?? "")
+                    mapWriter.string(value)
                 }
                 contextRID = runner.context.descriptors.put(
                     .buffer(mapWriter.data))
@@ -511,32 +342,22 @@ final class AidokuSourceRunner {
                     "get_image_request", args: [urlRID, contextRID])
                 var reader = PostcardReader(data)
                 let requestRID = Int32(try reader.zigzag())
-                // 无效请求也要回收句柄，不然每次封面失败漏一个
-                defer { runner.context.descriptors.remove(requestRID) }
                 guard let hostRequest =
                         runner.context.descriptors.request(requestRID),
                       let rewritten = hostRequest.url,
                       let url = URL(string: rewritten) else {
                     throw AidokuError.message("图源返回的图片请求无效")
                 }
+                defer { runner.context.descriptors.remove(requestRID) }
                 var request = URLRequest(url: url)
                 request.httpMethod = hostRequest.method
                 request.httpBody = hostRequest.body
-                request.timeoutInterval = hostRequest.timeout ?? 30
+                request.timeoutInterval = 30
                 for (key, value) in hostRequest.headers {
-                    // UA 与 Cookie 由宿主统一管：cf_clearance
-                    // 绑宿主 UA，图片只带 cf_clearance 不带
-                    // 登录 cookie（3.61/3.62 教训），源自设的
-                    // 这两个头剥掉，其余（Referer 等）保留
-                    let lowered = key.lowercased()
-                    if lowered == "user-agent" || lowered == "cookie" {
-                        continue
-                    }
                     request.setValue(value, forHTTPHeaderField: key)
                 }
                 return request
             } catch {
-                runner.imageRequestUnsupported = true
                 // 源没实现 get_image_request（导出不存在）时直连兜底；
                 // 其他错误也兜底一次，图片能出来比严格报错重要。
                 AppLog.warn(.aidoku,
