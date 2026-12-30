@@ -1114,10 +1114,11 @@ final class AidokuHostContext {
                 let bridge = challengeBridge ?? AidokuWebViewBridge(
                     sourceID: sourceID, userAgent: Self.userAgent)
                 challengeBridge = bridge
-                if let data = await Task.detached {
+                let fetched = await Task.detached {
                     bridge.fetchDataBlocking(url: url.absoluteString)
-                }.value, !data.isEmpty {
-                    return data
+                }.value
+                if let fetched, !fetched.isEmpty {
+                    return fetched
                 }
             }
             throw error
