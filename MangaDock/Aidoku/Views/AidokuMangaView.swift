@@ -72,6 +72,7 @@ struct AidokuMangaView: View {
             charactersSection
             chaptersSection
         }
+        .refreshable { await load() }
         .navigationTitle(manga.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
