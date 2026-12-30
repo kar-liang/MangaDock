@@ -1,26 +1,58 @@
 import Foundation
 import CryptoKit
 
-/// 图源章节下载：整章页图落盘，阅读时本地优先，断网可读。
-/// 目录：Application Support/Aidoku/downloads/<hash>/，页文件 0001.img…
-/// manifest.json 记录来源与页数，完整才算下载完成。
+/// 图源章节下载：打包成 CBZ 放 Documents/图源下载/（文件 App 可见，
+/// 命名「漫画名-章节名.cbz」），索引存 Application Support。
+/// 阅读时解包到 Caches 本地优先，断网可读。旧散图目录自动迁移。
 @MainActor
 final class AidokuDownloadStore: ObservableObject {
     static let shared = AidokuDownloadStore()
 
-    @Published private(set) var downloaded: Set<String> = []
+    struct Record: Codable, Identifiable {
+        var key: String
+        var title: String
+        var fileName: String
+        var pages: Int
+        var bytes: Int64
+        var id: String { key }
+    }
+
+    @Published private(set) var records: [Record] = []
     @Published private(set) var downloading: [String: Double] = [:]
 
-    private let root: URL
+    var downloaded: Set<String> { Set(records.map(\.key)) }
+    var totalBytes: Int64 { records.reduce(0) { $0 + $1.bytes } }
+
+    private let folder: URL
+    private let indexURL: URL
+    private let legacyRoot: URL
 
     private init() {
-        let base = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        root = base.appendingPathComponent(
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory,
+                           in: .userDomainMask)[0]
+        folder = docs.appendingPathComponent("图源下载",
+                                             isDirectory: true)
+        let support = fm.urls(for: .applicationSupportDirectory,
+                              in: .userDomainMask)[0]
+        indexURL = support.appendingPathComponent(
+            "Aidoku/downloads-index.json")
+        legacyRoot = support.appendingPathComponent(
             "Aidoku/downloads", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: root, withIntermediateDirectories: true)
-        refreshIndex()
+        try? fm.createDirectory(at: folder,
+                                withIntermediateDirectories: true)
+        try? fm.createDirectory(
+            at: indexURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        if let data = try? Data(contentsOf: indexURL),
+           let list = try? JSONDecoder().decode(
+               [Record].self, from: data) {
+            records = list.filter {
+                fm.fileExists(atPath: folder.appendingPathComponent(
+                    $0.fileName).path)
+            }
+        }
+        migrateLegacy()
     }
 
     static func key(sourceID: String, mangaKey: String,
@@ -28,26 +60,72 @@ final class AidokuDownloadStore: ObservableObject {
         "\(sourceID)|\(mangaKey)|\(chapterKey)"
     }
 
-    private func folder(for key: String) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8))
-        let name = digest.map { String(format: "%02x", $0) }.joined()
-        return root.appendingPathComponent(name, isDirectory: true)
+    private func saveIndex() {
+        if let data = try? JSONEncoder().encode(records) {
+            try? data.write(to: indexURL, options: .atomic)
+        }
     }
 
-    private func refreshIndex() {
-        var found: Set<String> = []
-        let dirs = (try? FileManager.default.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: nil)) ?? []
+    private static func sanitized(_ name: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
+        let cleaned = name.components(separatedBy: bad)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? "未命名" : cleaned
+    }
+
+    /// 旧散图目录（hash 文件夹 + manifest）转 CBZ。
+    private func migrateLegacy() {
+        let fm = FileManager.default
+        let dirs = (try? fm.contentsOfDirectory(
+            at: legacyRoot, includingPropertiesForKeys: nil)) ?? []
+        var changed = false
         for dir in dirs {
-            let manifest = dir.appendingPathComponent("manifest.json")
-            guard let data = try? Data(contentsOf: manifest),
+            guard let data = try? Data(contentsOf: dir
+                    .appendingPathComponent("manifest.json")),
                   let json = try? JSONSerialization.jsonObject(
-                    with: data) as? [String: Any],
+                      with: data) as? [String: Any],
                   let key = json["key"] as? String,
-                  (json["complete"] as? Bool) == true else { continue }
-            found.insert(key)
+                  (json["complete"] as? Bool) == true,
+                  !downloaded.contains(key) else { continue }
+            let title = (json["title"] as? String) ?? "未命名"
+            let files = ((try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.pathExtension == "img" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            guard !files.isEmpty else { continue }
+            let pages = files.compactMap { try? Data(contentsOf: $0) }
+            guard pages.count == files.count,
+                  let record = try? writeCBZ(
+                      key: key, title: title, pages: pages)
+            else { continue }
+            records.insert(record, at: 0)
+            changed = true
         }
-        downloaded = found
+        if changed {
+            saveIndex()
+            try? fm.removeItem(at: legacyRoot)
+            AppLog.info(.aidoku, "旧图源下载已迁移为 CBZ")
+        }
+    }
+
+    private func writeCBZ(key: String, title: String,
+                          pages: [Data]) throws -> Record {
+        let base = Self.sanitized(title)
+        var fileName = "\(base).cbz"
+        var suffix = 2
+        while FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent(fileName).path),
+              !records.contains(where: { $0.fileName == fileName
+                                         && $0.key == key }) {
+            fileName = "\(base) (\(suffix)).cbz"
+            suffix += 1
+        }
+        let data = Self.zipStored(pages: pages)
+        try data.write(to: folder.appendingPathComponent(fileName),
+                       options: .atomic)
+        return Record(key: key, title: title, fileName: fileName,
+                      pages: pages.count, bytes: Int64(data.count))
     }
 
     func isDownloaded(sourceID: String, mangaKey: String,
@@ -63,17 +141,40 @@ final class AidokuDownloadStore: ObservableObject {
                              chapterKey: chapterKey)]
     }
 
-    /// 已下载章节的本地页文件（按页序），没有返回 nil。
+    /// 已下载章节的本地页文件（解包到 Caches），没有返回 nil。
     func localPages(sourceID: String, mangaKey: String,
                     chapterKey: String) -> [URL]? {
         let key = Self.key(sourceID: sourceID, mangaKey: mangaKey,
                            chapterKey: chapterKey)
-        guard downloaded.contains(key) else { return nil }
-        let dir = folder(for: key)
-        let files = ((try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: nil)) ?? [])
+        guard let record = records.first(where: { $0.key == key })
+        else { return nil }
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined()
+        let cache = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AidokuDownloads/\(name)",
+                                    isDirectory: true)
+        let existing = ((try? FileManager.default
+            .contentsOfDirectory(at: cache,
+                                 includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "img" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if existing.count == record.pages { return existing }
+        guard let archive = try? ZipArchive(
+            fileURL: folder.appendingPathComponent(record.fileName))
+        else { return nil }
+        try? FileManager.default.createDirectory(
+            at: cache, withIntermediateDirectories: true)
+        var files: [URL] = []
+        for (index, entry) in archive.entries
+            .sorted(by: { $0.name < $1.name }).enumerated() {
+            guard let data = try? archive.data(for: entry)
+            else { return nil }
+            let file = cache.appendingPathComponent(
+                String(format: "%04d.img", index + 1))
+            try? data.write(to: file, options: .atomic)
+            files.append(file)
+        }
         return files.isEmpty ? nil : files
     }
 
@@ -99,61 +200,110 @@ final class AidokuDownloadStore: ObservableObject {
                 AppLog.warn(.aidoku, "下载跳过：含非 URL 页 \(chapter.displayTitle)")
                 return
             }
-            let dir = folder(for: key)
-            try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true)
+            var datas: [Data] = []
             for (index, entry) in urls.enumerated() {
-                let data = try await runner.fetchImage(
-                    urlString: entry.0, context: entry.1)
-                let file = dir.appendingPathComponent(
-                    String(format: "%04d.img", index + 1))
-                try data.write(to: file, options: .atomic)
+                datas.append(try await runner.fetchImage(
+                    urlString: entry.0, context: entry.1))
                 downloading[key] = Double(index + 1) / Double(urls.count)
             }
-            let manifest: [String: Any] = [
-                "key": key, "complete": true,
-                "title": "\(manga.title) \(chapter.displayTitle)",
-                "pages": urls.count,
-            ]
-            let data = try JSONSerialization.data(withJSONObject: manifest)
-            try data.write(to: dir.appendingPathComponent("manifest.json"),
-                           options: .atomic)
-            downloaded.insert(key)
+            let title = "\(manga.title)-\(chapter.displayTitle)"
+            let record = try writeCBZ(key: key, title: title,
+                                      pages: datas)
+            records.insert(record, at: 0)
+            saveIndex()
             AppLog.info(.aidoku,
-                        "下载完成 \(manga.title) \(chapter.displayTitle) \(urls.count) 页")
+                        "下载完成 \(title) \(datas.count) 页")
         } catch {
             AppLog.warn(.aidoku,
                         "下载失败 \(chapter.displayTitle)：\(error.localizedDescription)")
         }
     }
 
-    /// 已下载总占用（字节）。
-    var totalBytes: Int64 {
-        var total: Int64 = 0
-        let fm = FileManager.default
-        if let enumerator = fm.enumerator(
-            at: root, includingPropertiesForKeys: [.fileSizeKey]) {
-            for case let file as URL in enumerator {
-                total += Int64(
-                    (try? file.resourceValues(
-                        forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            }
-        }
-        return total
-    }
-
     func removeAll() {
-        try? FileManager.default.removeItem(at: root)
-        try? FileManager.default.createDirectory(
-            at: root, withIntermediateDirectories: true)
-        downloaded = []
+        for record in records {
+            try? FileManager.default.removeItem(
+                at: folder.appendingPathComponent(record.fileName))
+        }
+        records = []
+        saveIndex()
     }
 
-    func delete(sourceID: String, mangaKey: String, chapterKey: String) {
+    func delete(record: Record) {
+        try? FileManager.default.removeItem(
+            at: folder.appendingPathComponent(record.fileName))
+        records.removeAll { $0.key == record.key }
+        saveIndex()
+    }
+
+    func delete(sourceID: String, mangaKey: String,
+                chapterKey: String) {
         let key = Self.key(sourceID: sourceID, mangaKey: mangaKey,
                            chapterKey: chapterKey)
-        try? FileManager.default.removeItem(at: folder(for: key))
-        downloaded.remove(key)
+        if let record = records.first(where: { $0.key == key }) {
+            delete(record: record)
+        }
+    }
+
+    // MARK: ZIP（stored，无压缩，图片本身已压缩）
+
+    private static func zipStored(pages: [Data]) -> Data {
+        var out = Data()
+        var central = Data()
+        func u16(_ value: UInt16) -> Data {
+            withUnsafeBytes(of: value.littleEndian) { Data($0) }
+        }
+        func u32(_ value: UInt32) -> Data {
+            withUnsafeBytes(of: value.littleEndian) { Data($0) }
+        }
+        for (index, page) in pages.enumerated() {
+            let name = Data(String(format: "%04d.jpg",
+                                   index + 1).utf8)
+            let crc = crc32(page)
+            let offset = UInt32(out.count)
+            var local = Data()
+            local += u32(0x04034b50) + u16(20) + u16(0x0800)
+            local += u16(0) + u16(0) + u16(0)
+            local += u32(crc) + u32(UInt32(page.count))
+            local += u32(UInt32(page.count))
+            local += u16(UInt16(name.count)) + u16(0)
+            local += name
+            out += local + page
+            var entry = Data()
+            entry += u32(0x02014b50) + u16(20) + u16(20)
+            entry += u16(0x0800) + u16(0) + u16(0) + u16(0)
+            entry += u32(crc) + u32(UInt32(page.count))
+            entry += u32(UInt32(page.count))
+            entry += u16(UInt16(name.count))
+            entry += u16(0) + u16(0) + u16(0) + u16(0)
+            entry += u32(0) + u32(offset)
+            entry += name
+            central += entry
+        }
+        let centralOffset = UInt32(out.count)
+        out += central
+        var end = Data()
+        end += u32(0x06054b50) + u16(0) + u16(0)
+        end += u16(UInt16(pages.count)) + u16(UInt16(pages.count))
+        end += u32(UInt32(central.count)) + u32(centralOffset)
+        end += u16(0)
+        out += end
+        return out
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var table: [UInt32] = []
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = c & 1 == 1 ? 0xEDB88320 ^ (c >> 1) : c >> 1
+            }
+            table.append(c)
+        }
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFFFFFF
     }
 }
 

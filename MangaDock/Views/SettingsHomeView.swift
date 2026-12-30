@@ -327,18 +327,22 @@ struct StorageSettingsView: View {
                     downloads.removeAll()
                 }
                 .disabled(downloads.records.isEmpty)
-                HStack {
-                    Text("图源已下载章节")
-                    Spacer()
-                    Text(aidokuDownloads.downloaded.isEmpty
-                         ? "无"
-                         : "\(aidokuDownloads.downloaded.count) 章 · \(ByteCountFormatter.string(fromByteCount: aidokuDownloads.totalBytes, countStyle: .file))")
-                        .foregroundColor(.secondary)
+                NavigationLink {
+                    AidokuDownloadsView()
+                } label: {
+                    HStack {
+                        Text("图源已下载章节")
+                        Spacer()
+                        Text(aidokuDownloads.records.isEmpty
+                             ? "无"
+                             : "\(aidokuDownloads.records.count) 章 · \(ByteCountFormatter.string(fromByteCount: aidokuDownloads.totalBytes, countStyle: .file))")
+                            .foregroundColor(.secondary)
+                    }
                 }
                 Button("删除所有图源下载", role: .destructive) {
                     aidokuDownloads.removeAll()
                 }
-                .disabled(aidokuDownloads.downloaded.isEmpty)
+                .disabled(aidokuDownloads.records.isEmpty)
             } header: {
                 Text("离线下载")
             } footer: {
@@ -529,5 +533,38 @@ extension SettingsHomeView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             exit(0)
         }
+    }
+}
+
+
+/// 图源下载逐章管理：CBZ 在文件 App「图源下载」文件夹。
+struct AidokuDownloadsView: View {
+    @ObservedObject private var downloads = AidokuDownloadStore.shared
+
+    var body: some View {
+        List {
+            ForEach(downloads.records) { record in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(record.title).font(.body)
+                    Text("\(record.pages) 页 · \(ByteCountFormatter.string(fromByteCount: record.bytes, countStyle: .file))")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                .swipeActions {
+                    Button(role: .destructive) {
+                        downloads.delete(record: record)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                }
+            }
+        }
+        .overlay {
+            if downloads.records.isEmpty {
+                Text("还没有图源下载")
+                    .foregroundColor(.secondary)
+            }
+        }
+        .navigationTitle("图源下载")
     }
 }
