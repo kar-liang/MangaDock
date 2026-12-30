@@ -12,6 +12,7 @@ final class AidokuDownloadStore: ObservableObject {
         var key: String
         var title: String
         var fileName: String
+        var manga: String?
         var pages: Int
         var bytes: Int64
         var id: String { key }
@@ -50,14 +51,55 @@ final class AidokuDownloadStore: ObservableObject {
             records = list.filter {
                 fm.fileExists(atPath: folder.appendingPathComponent(
                     $0.fileName).path)
+                    || ($0.manga.map {
+                        fm.fileExists(atPath: folder
+                            .appendingPathComponent(
+                                Self.sanitized($0), isDirectory: true)
+                            .appendingPathComponent($0.fileName).path)
+                    } ?? false)
             }
         }
         migrateLegacy()
+        regroupFlatFiles()
+    }
+
+    /// 已下载的平铺 CBZ 按漫画名归入子文件夹。
+    private func regroupFlatFiles() {
+        let fm = FileManager.default
+        var changed = false
+        for index in records.indices where records[index].manga == nil {
+            let title = records[index].title
+            let manga = title.split(separator: "-").first
+                .map(String.init) ?? title
+            let dir = folder.appendingPathComponent(
+                Self.sanitized(manga), isDirectory: true)
+            try? fm.createDirectory(at: dir,
+                                    withIntermediateDirectories: true)
+            let from = folder.appendingPathComponent(
+                records[index].fileName)
+            let to = dir.appendingPathComponent(
+                records[index].fileName)
+            if fm.fileExists(atPath: from.path),
+               (try? fm.moveItem(at: from, to: to)) != nil {
+                records[index].manga = manga
+                changed = true
+            }
+        }
+        if changed { saveIndex() }
     }
 
     static func key(sourceID: String, mangaKey: String,
                     chapterKey: String) -> String {
         "\(sourceID)|\(mangaKey)|\(chapterKey)"
+    }
+
+    private func fileURL(for record: Record) -> URL {
+        if let manga = record.manga {
+            return folder.appendingPathComponent(
+                Self.sanitized(manga), isDirectory: true)
+                .appendingPathComponent(record.fileName)
+        }
+        return folder.appendingPathComponent(record.fileName)
     }
 
     private func saveIndex() {
@@ -110,22 +152,30 @@ final class AidokuDownloadStore: ObservableObject {
     }
 
     private func writeCBZ(key: String, title: String,
+                          manga: String? = nil,
                           pages: [Data]) throws -> Record {
         let base = Self.sanitized(title)
+        let dir = manga.map {
+            folder.appendingPathComponent(Self.sanitized($0),
+                                          isDirectory: true)
+        } ?? folder
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
         var fileName = "\(base).cbz"
         var suffix = 2
         while FileManager.default.fileExists(
-            atPath: folder.appendingPathComponent(fileName).path),
+            atPath: dir.appendingPathComponent(fileName).path),
               !records.contains(where: { $0.fileName == fileName
                                          && $0.key == key }) {
             fileName = "\(base) (\(suffix)).cbz"
             suffix += 1
         }
         let data = Self.zipStored(pages: pages)
-        try data.write(to: folder.appendingPathComponent(fileName),
+        try data.write(to: dir.appendingPathComponent(fileName),
                        options: .atomic)
         return Record(key: key, title: title, fileName: fileName,
-                      pages: pages.count, bytes: Int64(data.count))
+                      manga: manga, pages: pages.count,
+                      bytes: Int64(data.count))
     }
 
     func isDownloaded(sourceID: String, mangaKey: String,
@@ -161,7 +211,7 @@ final class AidokuDownloadStore: ObservableObject {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         if existing.count == record.pages { return existing }
         guard let archive = try? ZipArchive(
-            fileURL: folder.appendingPathComponent(record.fileName))
+            fileURL: fileURL(for: record))
         else { return nil }
         try? FileManager.default.createDirectory(
             at: cache, withIntermediateDirectories: true)
@@ -208,6 +258,7 @@ final class AidokuDownloadStore: ObservableObject {
             }
             let title = "\(manga.title)-\(chapter.displayTitle)"
             let record = try writeCBZ(key: key, title: title,
+                                      manga: manga.title,
                                       pages: datas)
             records.insert(record, at: 0)
             saveIndex()
@@ -222,7 +273,7 @@ final class AidokuDownloadStore: ObservableObject {
     func removeAll() {
         for record in records {
             try? FileManager.default.removeItem(
-                at: folder.appendingPathComponent(record.fileName))
+                at: fileURL(for: record))
         }
         records = []
         saveIndex()
@@ -230,7 +281,7 @@ final class AidokuDownloadStore: ObservableObject {
 
     func delete(record: Record) {
         try? FileManager.default.removeItem(
-            at: folder.appendingPathComponent(record.fileName))
+            at: fileURL(for: record))
         records.removeAll { $0.key == record.key }
         saveIndex()
     }
