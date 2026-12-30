@@ -16,9 +16,27 @@ struct AidokuSourceSettingsView: View {
     /// 改动后自增，强制整页按 defaults 最新值重渲染
     /// （requires 条件显隐也靠这个刷新）。
     @State private var revision = 0
+    /// P6 动态设置（get_settings），顶层加载后与静态合并。
+    @State private var dynamicItems: [AidokuSettingItem] = []
+    @State private var dynamicLoaded = false
 
     private var resolvedItems: [AidokuSettingItem] {
-        items ?? source.settings
+        if let items { return items }
+        return AidokuSettingItem.merged(static: source.settings,
+                                        dynamic: dynamicItems)
+    }
+
+    /// 设置变更通知（P6）：item 声明了 notification 就发给源，
+    /// fire-and-forget，不阻塞写回与重渲染。
+    private func notifyIfNeeded(_ item: AidokuSettingItem) {
+        guard let notification = item.notification,
+              !notification.isEmpty else { return }
+        Task { @MainActor in
+            if let runner = try? AidokuSourceStore.shared
+                .runner(for: source.id) {
+                await runner.notify(notification)
+            }
+        }
     }
 
     var body: some View {
@@ -32,6 +50,27 @@ struct AidokuSourceSettingsView: View {
         .id(revision)
         .navigationTitle(items == nil ? "\(source.name) 设置" : "设置")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            // 只在顶层拉动态设置；子页面 items 已是合并后的子集。
+            // 源没实现 get_settings 返回 nil，静默只用静态。
+            guard items == nil, !dynamicLoaded else { return }
+            dynamicLoaded = true
+            if let runner = try? AidokuSourceStore.shared
+                .runner(for: source.id),
+               let dynamic = try? await runner.dynamicSettings() {
+                dynamicItems = dynamic ?? []
+                // 动态项声明的默认值补注入（只填缺失，不覆盖
+                // 用户已改的值，与静态注入同一规则）
+                let defaults = AidokuHostDefaults(sourceID: source.id)
+                for item in AidokuSettingItem.flattened(dynamicItems) {
+                    if let key = item.key,
+                       let value = item.defaultDefaultsValue {
+                        defaults.setValueIfAbsent(value, forKey: key)
+                    }
+                }
+                revision += 1
+            }
+        }
     }
 
     // row 会递归调用自身（group 嵌套/page 子页），some View 推导
@@ -90,6 +129,7 @@ struct AidokuSourceSettingsView: View {
         case "text":
             AidokuTextSettingRow(item: item, defaults: defaults) {
                 revision += 1
+                notifyIfNeeded(item)
             }
         case "select":
             Picker(selection: stringBinding(item)) {
@@ -118,6 +158,7 @@ struct AidokuSourceSettingsView: View {
         case "multi-select":
             AidokuMultiSelectSettingRow(item: item, defaults: defaults) {
                 revision += 1
+                notifyIfNeeded(item)
             }
         case "stepper":
             Stepper(value: doubleBinding(item),
@@ -178,8 +219,20 @@ struct AidokuSourceSettingsView: View {
                     .foregroundColor(.secondary)
             }
             .padding(.vertical, 4)
+        case "button":
+            // button 靠 notification 触发源内动作（P6）；
+            // 没声明通知的 button 点了也没事发生，禁用明说
+            Button {
+                notifyIfNeeded(item)
+                revision += 1
+            } label: {
+                titleLabel(item)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(item.notification == nil)
         default:
-            // button 与未知类型：静态展示，不假装能点
+            // 未知类型：静态展示，不假装能点
             titleLabel(item)
                 .frame(minHeight: 44)
         }
@@ -222,6 +275,7 @@ struct AidokuSourceSettingsView: View {
                 guard let key = item.key else { return }
                 defaults.setValue(.bool(newValue), forKey: key)
                 revision += 1
+                notifyIfNeeded(item)
             })
     }
 
@@ -241,6 +295,7 @@ struct AidokuSourceSettingsView: View {
                 guard let key = item.key else { return }
                 defaults.setValue(.string(newValue), forKey: key)
                 revision += 1
+                notifyIfNeeded(item)
             })
     }
 
@@ -261,6 +316,7 @@ struct AidokuSourceSettingsView: View {
                       let value = Int32(exactly: newValue) else { return }
                 defaults.setValue(.int(value), forKey: key)
                 revision += 1
+                notifyIfNeeded(item)
             })
     }
 
@@ -276,6 +332,7 @@ struct AidokuSourceSettingsView: View {
                     defaults.setValue(.int(value), forKey: key)
                 }
                 revision += 1
+                notifyIfNeeded(item)
             })
     }
 

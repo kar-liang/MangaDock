@@ -1,5 +1,9 @@
 # MangaDock 更新日志
 
+## 3.65 (build 201)
+
+- P6：home/动态设置/deep_link/通知/image_request 收尾（爱芮分支合并）。
+
 ## 3.64 (build 200)
 
 - 图片被拦时 WebView fetch 兜底；清除所有数据后自动退出防回写。
