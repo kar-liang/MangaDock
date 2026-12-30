@@ -510,6 +510,6 @@ extension SettingsHomeView {
             kSecClass as String: kSecClassGenericPassword,
         ]
         SecItemDelete(query as CFDictionary)
-        AppLog.info("已清除所有数据", category: "app")
+        AppLog.info(.app, "已清除所有数据")
     }
 }
