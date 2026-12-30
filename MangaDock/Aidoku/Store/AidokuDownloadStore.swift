@@ -48,14 +48,14 @@ final class AidokuDownloadStore: ObservableObject {
         if let data = try? Data(contentsOf: indexURL),
            let list = try? JSONDecoder().decode(
                [Record].self, from: data) {
-            records = list.filter {
+            records = list.filter { record in
                 fm.fileExists(atPath: folder.appendingPathComponent(
-                    $0.fileName).path)
-                    || ($0.manga.map {
+                    record.fileName).path)
+                    || (record.manga.map { manga in
                         fm.fileExists(atPath: folder
                             .appendingPathComponent(
-                                Self.sanitized($0), isDirectory: true)
-                            .appendingPathComponent($0.fileName).path)
+                                Self.sanitized(manga), isDirectory: true)
+                            .appendingPathComponent(record.fileName).path)
                     } ?? false)
             }
         }
