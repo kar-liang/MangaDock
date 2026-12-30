@@ -135,3 +135,78 @@ enum AidokuError: LocalizedError {
         }
     }
 }
+
+// MARK: - P6：Listing / Home / DeepLink 模型
+//
+// 字段顺序与 aidoku-rs（MIT）structs/home.rs、structs/mod.rs
+// 的 Listing、structs/source.rs 的 DeepLinkResult 一一对应。
+
+struct AidokuListing: Hashable, Identifiable {
+    var id: String
+    var name: String
+    /// 0 default / 1 list（ListingKind）
+    var kind: Int = 0
+}
+
+enum AidokuLinkValue: Hashable {
+    case url(String)
+    case listing(AidokuListing)
+    case manga(AidokuManga)
+}
+
+struct AidokuHomeLink: Hashable {
+    var title: String
+    var subtitle: String?
+    var imageURL: String?
+    var value: AidokuLinkValue?
+}
+
+struct AidokuMangaWithChapter: Hashable {
+    var manga: AidokuManga
+    var chapter: AidokuChapter
+}
+
+struct AidokuFilterItem: Hashable {
+    var title: String
+    var values: [AidokuFilterValue]?
+}
+
+/// HomeComponentValue 的 7 个 variant，顺序照 aidoku-rs：
+/// imageScroller=0 bigScroller=1 scroller=2 mangaList=3
+/// mangaChapterList=4 filters=5 links=6。
+enum AidokuHomeComponentValue: Hashable {
+    case imageScroller(links: [AidokuHomeLink],
+                       autoScrollInterval: Float?,
+                       width: Int32?, height: Int32?)
+    case bigScroller(entries: [AidokuManga],
+                     autoScrollInterval: Float?)
+    case scroller(entries: [AidokuHomeLink],
+                  listing: AidokuListing?)
+    case mangaList(ranking: Bool, pageSize: Int32?,
+                   entries: [AidokuHomeLink],
+                   listing: AidokuListing?)
+    case mangaChapterList(pageSize: Int32?,
+                          entries: [AidokuMangaWithChapter],
+                          listing: AidokuListing?)
+    case filters([AidokuFilterItem])
+    case links([AidokuHomeLink])
+}
+
+struct AidokuHomeComponent: Hashable {
+    var title: String?
+    var subtitle: String?
+    var value: AidokuHomeComponentValue
+}
+
+struct AidokuHomeLayout: Hashable {
+    var components: [AidokuHomeComponent]
+}
+
+/// handle_deep_link 的结果。aidoku-rs 手工序列化为三个
+/// Option 字段（manga_key / chapter_key / listing），
+/// 不是 enum variant 编码，解码见 Postcard.swift。
+enum AidokuDeepLinkResult: Hashable {
+    case manga(key: String)
+    case chapter(mangaKey: String, key: String)
+    case listing(AidokuListing)
+}

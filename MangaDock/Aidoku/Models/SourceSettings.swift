@@ -64,6 +64,12 @@ struct AidokuSettingItem: Decodable, Identifiable {
     var url: String?
     /// login 项的登录方式："basic" / "web" 等；老源可能不写。
     var method: String?
+    /// 变更后要发给源的通知名（handle_notification，P6）。
+    /// 静态 settings.json 也可声明，动态设置解码时填入。
+    var notification: String?
+    /// 变更后要刷新的面（content/listings/settings/filters）。
+    /// 本期只记录不驱动刷新，见 P6 清单。
+    var refreshes: [String]?
 
     enum CodingKeys: String, CodingKey {
         case type, key, title, subtitle, footer
@@ -71,6 +77,12 @@ struct AidokuSettingItem: Decodable, Identifiable {
         case values, titles, items, placeholder
         case requires, requiresFalse
         case minimumValue, maximumValue, stepValue, url, method
+        case notification, refreshes
+    }
+
+    /// 动态设置解码（P6）逐字段填充用的空壳初始化。
+    init(type: String) {
+        self.type = type
     }
 
     /// ForEach 身份：key 优先，没有 key 的容器用标题+类型。
@@ -167,5 +179,22 @@ struct AidokuSettingItem: Decodable, Identifiable {
 
     static func parse(_ data: Data) -> [AidokuSettingItem] {
         (try? JSONDecoder().decode([AidokuSettingItem].self, from: data)) ?? []
+    }
+}
+
+extension AidokuSettingItem {
+    /// 静态 settings.json 与动态 get_settings 合并（P6）：
+    /// 动态项追加在静态之后；同 key 时动态覆盖静态
+    /// （动态是源运行时给的，更贴近当前状态，如登录态相关项）。
+    /// 无 key 的容器不参与去重，全部保留。
+    static func merged(static staticItems: [AidokuSettingItem],
+                       dynamic dynamicItems: [AidokuSettingItem])
+        -> [AidokuSettingItem] {
+        let dynamicKeys = Set(dynamicItems.compactMap(\.key))
+        let kept = staticItems.filter { item in
+            guard let key = item.key else { return true }
+            return !dynamicKeys.contains(key)
+        }
+        return kept + dynamicItems
     }
 }

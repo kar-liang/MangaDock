@@ -29,6 +29,10 @@ struct AidokuSourceBrowseView: View {
     /// 加载代次：快速切换筛选/搜索时旧请求回来要丢弃，
     /// 不然慢的那次会把新结果覆盖掉。
     @State private var loadToken = 0
+    /// P6 deep link：粘贴链接解析后跳转目标
+    @State private var showDeepLinkSheet = false
+    @State private var deepLinkManga: AidokuManga?
+    @State private var deepLinkListing: AidokuListing?
 
     /// 只做 select 类型筛选器（MVP 范围）；没有 options 的跳过。
     private var selectFilters: [AidokuStaticFilter] {
@@ -65,9 +69,24 @@ struct AidokuSourceBrowseView: View {
         .navigationTitle(source.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            // 有 settings.json 的源才给设置入口（P1 静态渲染）
-            if !source.settings.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 16) {
+                    // P6 源首页（get_home）；没实现的源进去明说
+                    NavigationLink {
+                        AidokuSourceHomeView(source: source)
+                    } label: {
+                        Image(systemName: "house")
+                    }
+                    .accessibilityLabel("图源首页")
+                    // P6 deep link：粘贴站内链接解析跳转
+                    Button {
+                        showDeepLinkSheet = true
+                    } label: {
+                        Image(systemName: "link")
+                    }
+                    .accessibilityLabel("解析链接")
+                    // 设置入口常驻：动态设置（get_settings）的源
+                    // 可能没有静态 settings.json
                     NavigationLink {
                         AidokuSourceSettingsView(source: source)
                     } label: {
@@ -76,6 +95,28 @@ struct AidokuSourceBrowseView: View {
                     .accessibilityLabel("图源设置")
                 }
             }
+        }
+        .sheet(isPresented: $showDeepLinkSheet) {
+            AidokuDeepLinkSheet(source: source) { result in
+                switch result {
+                case .manga(let key):
+                    deepLinkManga = AidokuManga(key: key, title: key)
+                case .chapter(let mangaKey, _):
+                    // 章节级跳转先落到漫画详情，章节 key
+                    // 详情页刷新后由用户点选（见 P6 清单）
+                    deepLinkManga = AidokuManga(key: mangaKey,
+                                                title: mangaKey)
+                case .listing(let listing):
+                    deepLinkListing = listing
+                }
+            }
+        }
+        .navigationDestination(item: $deepLinkManga) { manga in
+            AidokuMangaView(source: source, initialManga: manga)
+                .hidesRootBar()
+        }
+        .navigationDestination(item: $deepLinkListing) { listing in
+            AidokuListingView(source: source, listing: listing)
         }
         // 搜索框常驻显示：默认 drawer 要下拉才出现，真机上根本找不到
         .searchable(text: $query,
@@ -431,5 +472,83 @@ struct AsyncCoverView: View {
         if !Task.isCancelled {
             failed = true
         }
+    }
+}
+
+// MARK: - P6：deep link 解析
+
+/// 粘贴站内链接，经源 handle_deep_link 解析后回调跳转。
+/// 源没实现或不处理这个链接时明说，不假装跳转。
+private struct AidokuDeepLinkSheet: View {
+    let source: InstalledAidokuSource
+    var onResolve: (AidokuDeepLinkResult) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var urlText = ""
+    @State private var isResolving = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("粘贴\(source.name)的站内链接",
+                              text: $urlText)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } footer: {
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .foregroundColor(.red)
+                    }
+                }
+                Section {
+                    Button {
+                        Task { await resolve() }
+                    } label: {
+                        HStack {
+                            Text("解析并打开")
+                            if isResolving {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isResolving
+                              || urlText.trimmingCharacters(
+                                in: .whitespaces).isEmpty)
+                }
+            }
+            .navigationTitle("解析链接")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    @MainActor
+    private func resolve() async {
+        let url = urlText.trimmingCharacters(in: .whitespaces)
+        guard !url.isEmpty else { return }
+        isResolving = true
+        errorMessage = nil
+        do {
+            let runner = try AidokuSourceStore.shared
+                .runner(for: source.id)
+            if let result = try await runner.deepLink(url: url) {
+                dismiss()
+                onResolve(result)
+            } else {
+                errorMessage = "这个图源不处理这个链接。"
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isResolving = false
     }
 }
