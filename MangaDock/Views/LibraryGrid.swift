@@ -40,6 +40,7 @@ struct CoverBox: View {
     @State private var image: UIImage?
     @State private var attempted = false
     @State private var showPhotoPicker = false
+    @State private var showBangumiPicker = false
     @State private var pickedPhoto: PhotosPickerItem?
     @State private var confirmClearHistory = false
 
@@ -78,6 +79,15 @@ struct CoverBox: View {
             .photosPicker(isPresented: $showPhotoPicker,
                           selection: $pickedPhoto,
                           matching: .images)
+            .sheet(isPresented: $showBangumiPicker) {
+                // 自动匹配不上时手动挑条目，挑完直接换封面
+                BangumiLinkView(seriesName: item.displayName) { picked in
+                    BangumiClient.shared.link(
+                        seriesURL: item.url.absoluteString,
+                        subjectID: picked.id)
+                    Task { _ = await CoverStore.shared.applyBangumiCover(for: item) }
+                }
+            }
             .confirmationDialog("清除所有阅读记录？",
                                 isPresented: $confirmClearHistory,
                                 titleVisibility: .visible) {
@@ -127,6 +137,19 @@ struct CoverBox: View {
             showPhotoPicker = true
         } label: {
             Label("设置自定义封面", systemImage: "photo.on.rectangle")
+        }
+
+        if BangumiClient.shared.isEnabled {
+            Button {
+                Task {
+                    // 匹配不上条目就弹手动关联，挑完自动换封面
+                    let applied = await CoverStore.shared
+                        .applyBangumiCover(for: item)
+                    if !applied { showBangumiPicker = true }
+                }
+            } label: {
+                Label("使用 Bangumi 封面", systemImage: "sparkles")
+            }
         }
 
         if CoverStore.shared.hasCustomCover(for: item) {

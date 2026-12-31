@@ -187,13 +187,31 @@ extension PrivateShelfView {
     }
 
     func aidokuTileLabel(_ entry: AidokuShelfEntry) -> some View {
+        AidokuPrivateTileLabel(entry: entry)
+    }
+}
+
+/// 隐私空间图源格：封面必须和主书架一样经源的 runner 加载。
+/// 此前 runner 传 nil，源封面永远加载不了，只能落到 Bangumi
+/// 按标题兜底，标题撞名就换成别人的封面（Yuan 2026-12-31
+/// 真机报：加入隐私书架封面就变、移除恢复）。
+private struct AidokuPrivateTileLabel: View {
+    let entry: AidokuShelfEntry
+
+    @State private var runner: AidokuSourceRunner?
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            AsyncCoverView(runner: nil, cover: entry.cover,
+            AsyncCoverView(runner: runner, cover: entry.cover,
                            title: entry.title)
             Text(entry.title)
                 .font(.footnote)
                 .lineLimit(2)
                 .foregroundColor(.primary)
+        }
+        .contentShape(Rectangle())
+        .task(id: entry.sourceID) {
+            runner = try? AidokuSourceStore.shared.runner(for: entry.sourceID)
         }
     }
 }

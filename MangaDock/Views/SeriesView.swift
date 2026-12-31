@@ -195,6 +195,8 @@ struct SeriesView: View {
             BangumiLinkView(seriesName: folder.displayName) { picked in
                 BangumiClient.shared.link(seriesURL: folder.url.absoluteString,
                                           subjectID: picked.id)
+                // 书架封面跟着换成新条目的
+                CoverStore.shared.scheduleBangumiBackfill(for: folder, force: true)
                 bangumi = picked
                 bangumiTried = true
                 // 换了条目，角色表得跟着换
@@ -265,6 +267,8 @@ struct SeriesView: View {
         if let cached = BangumiClient.shared.cachedSubject(forSeriesURL: seriesKey) {
             bangumi = cached
             bangumiTried = true
+            // 详情已匹配：书架封面同步成 Bangumi 封面
+            CoverStore.shared.scheduleBangumiBackfill(for: folder)
             if let chars = BangumiClient.shared.cachedCharacters(subjectID: cached.id) {
                 bangumiCharacters = chars
             } else {
@@ -290,6 +294,8 @@ struct SeriesView: View {
         bangumiTried = true
 
         if let subject = bangumi {
+            // 刚匹配上：书架封面同步成 Bangumi 封面
+            CoverStore.shared.scheduleBangumiBackfill(for: folder)
             bangumiCharacters = await BangumiClient.shared.characters(subjectID: subject.id)
         }
     }

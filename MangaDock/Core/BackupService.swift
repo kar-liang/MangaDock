@@ -521,7 +521,6 @@ extension BackupService {
         ReadStateStore.shared.reload()
         PrivacyStore.shared.reload()
         SeriesUpdateStore.shared.reload()
-        WebComicStore.shared.reload()
         LayoutPreference.shared.reload()
         ABSAccountStore.shared.reload()
         ABSStatusStore.shared.resetAll()

@@ -101,6 +101,10 @@ final class CoverStore: ObservableObject {
     private var inFlight: Set<String> = []
     /// 已经在后台排队的系列，避免每次重新进格子都排一次
     private var backfillQueued: Set<String> = []
+    /// 本次运行已换上 Bangumi 封面的系列，不再重复拉取/写盘
+    private var bangumiCoverApplied: Set<String> = []
+    /// 上次补封面尝试时间：失败后冷却 10 分钟再试，避免每次进格子都打请求
+    private var bangumiBackfillAttemptedAt: [String: Date] = [:]
 
     func image(for item: WebDAVItem) -> UIImage? {
         images[item.id]
@@ -108,7 +112,14 @@ final class CoverStore: ObservableObject {
 
     func load(_ item: WebDAVItem, client: RemoteClient) async {
         let key = item.id
-        if images[key] != nil || inFlight.contains(key) { return }
+        if images[key] != nil {
+            // 内存里已有封面也要给 Bangumi 补封面留机会：详情页刚匹配上
+            // 条目时书架格子早就加载完了，不补这一下封面永远不同步
+            // （Yuan 2026-12-31 真机报：详情已匹配、书架还是首图封面）
+            scheduleBangumiBackfill(for: item)
+            return
+        }
+        if inFlight.contains(key) { return }
 
         // Nothing to cover for unsupported files.
         guard item.isImage || item.isArchive || item.isDirectory else { return }
@@ -140,32 +151,80 @@ final class CoverStore: ObservableObject {
 
     /// 书架上的书第一次出现时可能还没匹配过 Bangumi 条目。
     /// 这里在后台排队搜一次，命中后直接换上封面并通知格子刷新。
-    private func scheduleBangumiBackfill(for item: WebDAVItem) {
+    /// 详情页匹配/更换条目后也调这里，把书架封面同步过去；
+    /// 更换条目时 force 跳过已应用/冷却记录。
+    func scheduleBangumiBackfill(for item: WebDAVItem, force: Bool = false) {
         guard BangumiClient.shared.isEnabled else { return }
         guard !hasCustomCover(for: item) else { return }
         let seriesURL = item.url.absoluteString
         guard !backfillQueued.contains(seriesURL) else { return }
+        if !force {
+            guard !bangumiCoverApplied.contains(seriesURL) else { return }
+            if let last = bangumiBackfillAttemptedAt[seriesURL],
+               Date().timeIntervalSince(last) < 600 { return }
+        }
         backfillQueued.insert(seriesURL)
+        bangumiBackfillAttemptedAt[seriesURL] = Date()
 
         Task {
             defer { backfillQueued.remove(seriesURL) }
 
-            // 还没匹配过：先排队搜一次；已经匹配过就直接取封面
             if BangumiClient.shared.cachedSubject(forSeriesURL: seriesURL) == nil {
-                let matched = await BangumiClient.shared
-                    .enqueueResolve(name: item.displayName, seriesURL: seriesURL).value
-                guard matched else { return }
+                if let linkedID = BangumiClient.shared.linkedSubjectID(for: seriesURL) {
+                    // 已匹配但详情缓存不在本地（手动关联会清缓存）：
+                    // 直接拉详情。走 enqueueResolve 会因映射已存在返回
+                    // false，封面就永远补不上
+                    _ = await BangumiClient.shared.detail(id: linkedID)
+                } else {
+                    // 还没匹配过：先排队搜一次
+                    let matched = await BangumiClient.shared
+                        .enqueueResolve(name: item.displayName, seriesURL: seriesURL).value
+                    guard matched else { return }
+                }
             }
             guard let cover = await BangumiClient.shared.coverImage(forSeriesURL: seriesURL) else {
                 return
             }
             let key = item.id
             images[key] = cover
+            bangumiCoverApplied.insert(seriesURL)
             if let data = cover.jpegData(compressionQuality: 0.82) {
                 CacheManager.storeCover(data, key: key)
             }
             NotificationCenter.default.post(name: .coversDidChange, object: nil)
         }
+    }
+
+    /// 长按菜单「使用 Bangumi 封面」：手动把这本的封面换成 Bangumi 的，
+    /// 与自定义封面互补——选了它就摘掉自定义标记，之后由补封面逻辑
+    /// 维护（详情页更换条目也会跟着换）。还没匹配上条目时先自动搜一次；
+    /// 搜不到返回 false，调用方弹手动关联列表让用户挑。
+    @discardableResult
+    func applyBangumiCover(for item: WebDAVItem) async -> Bool {
+        guard BangumiClient.shared.isEnabled else { return false }
+        let seriesURL = item.url.absoluteString
+        if BangumiClient.shared.cachedSubject(forSeriesURL: seriesURL) == nil {
+            if let linkedID = BangumiClient.shared.linkedSubjectID(for: seriesURL) {
+                _ = await BangumiClient.shared.detail(id: linkedID)
+            } else {
+                _ = await BangumiClient.shared.subject(
+                    forSeriesNamed: item.displayName, seriesURL: seriesURL)
+            }
+        }
+        guard let cover = await BangumiClient.shared.coverImage(forSeriesURL: seriesURL) else {
+            return false
+        }
+        let key = item.id
+        images[key] = cover
+        bangumiCoverApplied.insert(seriesURL)
+        bangumiBackfillAttemptedAt[seriesURL] = Date()
+        if let data = cover.jpegData(compressionQuality: 0.82) {
+            CacheManager.storeCover(data, key: key)
+        }
+        CacheManager.unmarkManualCover(key: key)
+        dropManifest(itemID: key)
+        NotificationCenter.default.post(name: .coversDidChange, object: nil)
+        return true
     }
 
     func clearMemory() {

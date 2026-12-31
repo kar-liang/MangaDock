@@ -89,6 +89,12 @@ enum CacheManager {
         try? Data().write(to: manualCoverMarker(key: key))
     }
 
+    /// 只摘手动标记、不删封面图：用户改选 Bangumi 封面时用，
+    /// 之后补封面逻辑接管，不再当自定义封面保护。
+    static func unmarkManualCover(key: String) {
+        try? FileManager.default.removeItem(at: manualCoverMarker(key: key))
+    }
+
     static func deleteCover(key: String) {
         try? FileManager.default.removeItem(at: coverURL(key: key))
         try? FileManager.default.removeItem(at: manualCoverMarker(key: key))
