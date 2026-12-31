@@ -20,29 +20,29 @@ enum PerComicPrefs {
 
     // MARK: - Enhance on/off（按部记忆，与翻译开关同一 seriesKey）
 
-    private static func seriesKey(_ field: String, _ seriesKey: String) -> String {
+    private static func seriesPrefKey(_ field: String, _ seriesKey: String) -> String {
         "mangadock.percomic.\(field).\(seriesKey)"
     }
 
     static func enhanceEnabled(forSeries seriesKey: String, default defaultValue: Bool) -> Bool {
-        if let v = UserDefaults.standard.object(forKey: seriesKey("enhance", seriesKey)) as? Bool {
+        if let v = UserDefaults.standard.object(forKey: seriesPrefKey("enhance", seriesKey)) as? Bool {
             return v
         }
         return defaultValue
     }
 
     static func setEnhance(_ on: Bool, forSeries seriesKey: String) {
-        UserDefaults.standard.set(on, forKey: seriesKey("enhance", seriesKey))
+        UserDefaults.standard.set(on, forKey: seriesPrefKey("enhance", seriesKey))
     }
 
     // MARK: - AI scale (2 or 4)
 
     static func aiScale(forSeries seriesKey: String, default defaultValue: Int) -> Int {
-        let raw = UserDefaults.standard.integer(forKey: seriesKey("scale", seriesKey))
+        let raw = UserDefaults.standard.integer(forKey: seriesPrefKey("scale", seriesKey))
         return (raw == 4 || raw == 2) ? raw : defaultValue
     }
 
     static func setAIScale(_ scale: Int, forSeries seriesKey: String) {
-        UserDefaults.standard.set(scale, forKey: seriesKey("scale", seriesKey))
+        UserDefaults.standard.set(scale, forKey: seriesPrefKey("scale", seriesKey))
     }
 }
