@@ -24,6 +24,18 @@
       ],
       "baseURL": "https://www.baozimh.com",
       "minAppVersion": "0.7.1"
+    },
+    {
+      "id": "en.manga18club",
+      "name": "Manga18.Club",
+      "version": 1,
+      "iconURL": "en.manga18club.png",
+      "downloadURL": "en.manga18club-v1.aix",
+      "languages": [
+        "en"
+      ],
+      "baseURL": "https://manga18.club",
+      "minAppVersion": "0.7.1"
     }
   ]
 }
