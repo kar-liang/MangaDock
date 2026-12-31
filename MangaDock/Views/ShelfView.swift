@@ -63,10 +63,8 @@ struct ShelfView: View {
                 }
             }
             .navigationTitle("书架")
-            // 根页显式声明 tabBar 可见：只靠子页 .hidden 时，
-            // pop 回来底栏是瞬间蹦出来的、没有滑入动画
-            // （Yuan 2026-12-31 录屏确认）
-            .toolbar(.visible, for: .tabBar)
+            // 底栏显隐由 TabBarVisibility 管，根页不要声明
+            // .toolbar(.visible/.hidden)，见 Components.swift
             .searchable(text: $query, prompt: "搜书名")
             .task {
                 // 进书架顺手查一遍新话（10 分钟内查过就跳过）。

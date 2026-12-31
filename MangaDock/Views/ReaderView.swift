@@ -90,7 +90,8 @@ struct ReaderView: View {
         .preferredColorScheme(.light)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
+        // tabBar 隐藏由外层 hidesRootBar() 管（见 TabBarVisibility），
+        // 这里再声明 .toolbar(.hidden) 会让 pop 回根页时底栏晚一拍出现
         .statusBarHidden(!showBars)
         .task { await reload() }
         .onChange(of: model.currentItem.url) { _ in

@@ -129,8 +129,6 @@ struct ResourceLibraryView: View {
                 .padding(16)
             }
             .navigationTitle("资源库")
-            // 同书架：根页显式声明 tabBar 可见，pop 回来底栏带动画
-            .toolbar(.visible, for: .tabBar)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
                         prompt: "搜索")
             .toolbar {

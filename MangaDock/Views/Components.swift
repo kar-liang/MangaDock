@@ -116,12 +116,58 @@ struct LibraryNavigationModifier: ViewModifier {
 
 /// 推到二级页面时把标签栏收起来。
 ///
-/// 用回系统 TabView 之后这件事又变简单了：直接 `.toolbar(.hidden, for: .tabBar)`
-/// 交给系统处理，push/pop 自带滑出滑入动画。
-/// （之前自绘底栏时得靠页面自己上报计数，那套已经删了。）
+/// 不用 `.toolbar(.hidden, for: .tabBar)`：pop 回根页时系统要等转场
+/// 结束才把底栏放出来，中间有一瞬间是消失的、然后瞬间蹦出
+/// （Yuan 2026-12-31 两次录屏）。根页声明 `.toolbar(.visible)` 又会
+/// 压过子页的 `.hidden` 变常驻（3.77 真机证伪）。
+/// 改自己管 UITabBar.isHidden：子页出现/消失时计数，pop 一开始
+/// （子页 onDisappear）就立刻显示，回到书架/资源库底栏直接在。
+/// 显示延迟一小拍再确认计数归零，防 push 更深一层时闪一下。
 struct RootBarHidingModifier: ViewModifier {
     func body(content: Content) -> some View {
-        content.toolbar(.hidden, for: .tabBar)
+        content
+            .onAppear { TabBarVisibility.enter() }
+            .onDisappear { TabBarVisibility.leave() }
+    }
+}
+
+enum TabBarVisibility {
+    private static var depth = 0
+
+    static func enter() {
+        depth += 1
+        setHidden(true)
+    }
+
+    static func leave() {
+        depth = max(0, depth - 1)
+        guard depth == 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            if depth == 0 { setHidden(false) }
+        }
+    }
+
+    private static func setHidden(_ hidden: Bool) {
+        guard let tabBar = findTabBar(), tabBar.isHidden != hidden else { return }
+        tabBar.isHidden = hidden
+    }
+
+    private static func findTabBar() -> UITabBar? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        for scene in scenes {
+            for window in scene.windows where !window.isHidden {
+                if let bar = search(window) { return bar }
+            }
+        }
+        return nil
+    }
+
+    private static func search(_ view: UIView) -> UITabBar? {
+        if let bar = view as? UITabBar { return bar }
+        for sub in view.subviews {
+            if let bar = search(sub) { return bar }
+        }
+        return nil
     }
 }
 
