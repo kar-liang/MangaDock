@@ -129,6 +129,8 @@ struct ResourceLibraryView: View {
                 .padding(16)
             }
             .navigationTitle("资源库")
+            .onAppear { TabBarVisibility.rootAppeared() }
+            .onDisappear { TabBarVisibility.rootDisappeared() }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
                         prompt: "搜索")
             .toolbar {

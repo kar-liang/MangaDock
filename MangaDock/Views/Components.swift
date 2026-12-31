@@ -120,9 +120,9 @@ struct LibraryNavigationModifier: ViewModifier {
 /// 结束才把底栏放出来，中间有一瞬间是消失的、然后瞬间蹦出
 /// （Yuan 2026-12-31 两次录屏）。根页声明 `.toolbar(.visible)` 又会
 /// 压过子页的 `.hidden` 变常驻（3.77 真机证伪）。
-/// 改自己管 UITabBar.isHidden：子页出现/消失时计数，pop 一开始
-/// （子页 onDisappear）就立刻显示，回到书架/资源库底栏直接在。
-/// 显示延迟一小拍再确认计数归零，防 push 更深一层时闪一下。
+/// 改自己管 UITabBar.isHidden：子页出现时隐藏计数，根页出现时
+/// 立刻显示（onAppear 在 pop 转场一开始触发），回到书架/资源库
+/// 底栏全程都在。leave() 的延迟显示是切 Tab 等场景的兜底。
 struct RootBarHidingModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
@@ -145,6 +145,21 @@ enum TabBarVisibility {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             if depth == 0 { setHidden(false) }
         }
+    }
+
+    /// 根页出现时立刻显示。子页 onDisappear 要等 pop 转场结束才触发，
+    /// 只靠 leave() 底栏还是晚一拍（3.78 真机证伪，和 3.76 一样）；
+    /// 根页 onAppear 在转场一开始就触发，底栏跟着页面一起回来。
+    /// 切 Tab 到根页时也会触发，显示是对的；计数不清零，
+    /// 回原 Tab 时子页 onAppear 会重新隐藏。
+    static func rootAppeared() {
+        setHidden(false)
+    }
+
+    /// 根页消失：侧滑返回中途取消时根页先出现后消失，此时子页
+    /// 还在栈上（计数 > 0），把底栏重新藏回去。
+    static func rootDisappeared() {
+        if depth > 0 { setHidden(true) }
     }
 
     private static func setHidden(_ hidden: Bool) {

@@ -65,6 +65,8 @@ struct ShelfView: View {
             .navigationTitle("书架")
             // 底栏显隐由 TabBarVisibility 管，根页不要声明
             // .toolbar(.visible/.hidden)，见 Components.swift
+            .onAppear { TabBarVisibility.rootAppeared() }
+            .onDisappear { TabBarVisibility.rootDisappeared() }
             .searchable(text: $query, prompt: "搜书名")
             .task {
                 // 进书架顺手查一遍新话（10 分钟内查过就跳过）。
