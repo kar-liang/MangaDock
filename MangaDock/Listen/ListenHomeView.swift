@@ -317,7 +317,8 @@ struct ListenHomeView: View {
                 .frame(width: 120, height: 120)
             Text(entry.item.title)
                 .font(.subheadline.weight(.medium))
-                .lineLimit(2)
+                // 预留两行：一行标题的卡进度条/还剩时长与两行标题对齐
+                .lineLimit(2, reservesSpace: true)
                 .frame(width: 120, alignment: .leading)
             ProgressView(value: fraction)
                 .frame(width: 120)
@@ -436,7 +437,9 @@ struct ListenBookGridSection: View {
                 .aspectRatio(1, contentMode: .fit)
             Text(item.title)
                 .font(.caption.weight(.medium))
-                .lineLimit(2)
+                // 预留两行：一行标题的格子作者行与两行标题对齐
+                // （Yuan 2026-12-31 截图：一世之尊一行、旁边三体两行）
+                .lineLimit(2, reservesSpace: true)
             if !item.authorName.isEmpty {
                 Text(item.authorName)
                     .font(.caption2)

@@ -206,7 +206,7 @@ private struct AidokuPrivateTileLabel: View {
                            title: entry.title)
             Text(entry.title)
                 .font(.footnote)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)
                 .foregroundColor(.primary)
         }
         .contentShape(Rectangle())

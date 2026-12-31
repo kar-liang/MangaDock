@@ -55,17 +55,20 @@ struct ListenCoverImage: View {
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack {
-            Color.secondary.opacity(0.15)
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                Image(systemName: "headphones")
-                    .foregroundStyle(.secondary)
+        // Color.clear 定尺寸、图片 overlay 填充裁切：直接 ZStack 叠
+        // scaledToFill 时格子高度被封面原图比例带走，网格里竖图
+        // 封面比方图高一截、同行不对齐（Yuan 2026-12-31 截图）
+        Color.secondary.opacity(0.15)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "headphones")
+                        .foregroundStyle(.secondary)
+                }
             }
-        }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .task(id: bookId) {
             image = await ListenCoverCache.shared.image(

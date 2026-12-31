@@ -232,7 +232,8 @@ struct CoverTile: View {
                      newChapterCount: newChapterCount, extraMenu: extraMenu)
             Text(item.displayName)
                 .font(.caption)
-                .lineLimit(2)
+                // 预留两行：同行格子底边对齐（同听书网格）
+                .lineLimit(2, reservesSpace: true)
                 .multilineTextAlignment(.leading)
                 .foregroundColor(.primary)
         }

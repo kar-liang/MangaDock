@@ -88,7 +88,7 @@ struct TextBlock: Codable, Identifiable, Equatable {
 /// 一页的完整结果：文字位置 + 译文。
 struct PageTranslation: Codable, Equatable {
     var blocks: [TextBlock]
-    /// 整页的主导语种，用来决定 `TranslationSession` 的源语言。
+    /// 整页的主导语种。
     var dominantLanguage: String?
     var targetLanguage: String
     var updatedAt: Date

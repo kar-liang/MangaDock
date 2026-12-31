@@ -363,6 +363,8 @@ struct AsyncCoverView: View {
 
     @State private var image: UIImage?
     @State private var failed = false
+    /// 当前 image 对应的 cover；runner 后到重载时不清图，避免闪占位
+    @State private var loadedCover: String?
 
     var body: some View {
         Color.clear
@@ -382,8 +384,12 @@ struct AsyncCoverView: View {
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
             )
             // cover 变了（cell 复用）就重载；旧任务会被系统取消，
-            // load 里再查一次 isCancelled 防迟到的旧图盖掉新图
-            .task(id: cover ?? "") {
+            // load 里再查一次 isCancelled 防迟到的旧图盖掉新图。
+            // runner 也进 id：书架/隐私格的 runner 是 .task 异步解析的，
+            // 首帧 runner=nil 时只能落 Bangumi 标题兜底（缓存命中即
+            // 串图），runner 到达后必须重载换回源封面（Yuan
+            // 2026-12-31 真机：隐私空间进详情返回才对、退出重进又错）
+            .task(id: "\(cover ?? "")|\(runner == nil ? 0 : 1)") {
                 await load()
             }
     }
@@ -399,7 +405,10 @@ struct AsyncCoverView: View {
     }
 
     private func load() async {
-        image = nil
+        if loadedCover != cover {
+            image = nil
+        }
+        loadedCover = cover
         failed = false
         if let runner, let cover, !cover.isEmpty {
             do {

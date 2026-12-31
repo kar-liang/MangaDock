@@ -63,6 +63,10 @@ struct ShelfView: View {
                 }
             }
             .navigationTitle("书架")
+            // 根页显式声明 tabBar 可见：只靠子页 .hidden 时，
+            // pop 回来底栏是瞬间蹦出来的、没有滑入动画
+            // （Yuan 2026-12-31 录屏确认）
+            .toolbar(.visible, for: .tabBar)
             .searchable(text: $query, prompt: "搜书名")
             .task {
                 // 进书架顺手查一遍新话（10 分钟内查过就跳过）。
@@ -238,7 +242,8 @@ private struct AidokuShelfTile: View {
             AsyncCoverView(runner: runner, cover: entry.cover, title: entry.title)
             Text(entry.title)
                 .font(.caption)
-                .lineLimit(2)
+                // 预留两行：副标题行与两行书名对齐（同听书网格）
+                .lineLimit(2, reservesSpace: true)
                 .foregroundColor(.primary)
             Text(subtitle)
                 .font(.caption2)

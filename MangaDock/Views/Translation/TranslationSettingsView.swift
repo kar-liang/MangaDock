@@ -1,24 +1,19 @@
 import SwiftUI
-import Translation
 
-/// 翻译设置。
-///
-/// 两条腿：
-/// - **大模型**（OpenAI 兼容接口）：质量最好，但要填地址/Key/模型名，
-///   而且**台词的文字会发到那个接口**（图片永远不会）。
-/// - **系统端上翻译**：iOS 18 自带的 Translation 框架，完全离线，质量一般。
-///
-/// 默认 `auto`：配了接口走大模型，没配退回端上。
+/// 翻译设置。只走大模型（OpenAI 兼容接口，Yuan 2026-12-31 定，
+/// 系统端上翻译已移除）：质量最好，但要填地址/Key/模型名，
+/// 而且**台词的文字会发到那个接口**（图片永远不会）。
+/// 每次翻译结果都缓存到磁盘，重开同一话直接命中。
 struct TranslationSettingsView: View {
     @AppStorage(TranslationPrefs.targetKey) private var targetRaw = TranslationTarget.simplifiedChinese.rawValue
     @AppStorage(TranslationPrefs.sourceKey) private var sourceRaw = TranslationSourceHint.auto.rawValue
     @AppStorage(TranslationPrefs.autoKey) private var autoTranslate = true
     @AppStorage(TranslationPrefs.refineKey) private var refineSmallText = true
     @AppStorage(TranslationPrefs.fontSizeKey) private var fontSize = 14.0
+    @AppStorage(TranslationPrefs.cardOpacityKey) private var cardOpacity = 0.90
     @AppStorage(TranslationPrefs.prefetchKey) private var prefetchEnabled = true
     @AppStorage(TranslationPrefs.prefetchCountKey) private var prefetchCount = 2
 
-    @AppStorage(TranslationPrefs.engineKey) private var engineRaw = TranslationEngine.auto.rawValue
     @AppStorage(TranslationPrefs.baseURLKey) private var baseURL = ""
     @AppStorage(TranslationPrefs.modelKey) private var model = ""
 
@@ -32,42 +27,12 @@ struct TranslationSettingsView: View {
     @State private var cacheSize = TranslationCache.formattedSize()
     @State private var confirmClear = false
 
-    private var engine: TranslationEngine {
-        TranslationEngine(rawValue: engineRaw) ?? .auto
-    }
-
     private var currentTarget: TranslationTarget {
         TranslationTarget(rawValue: targetRaw) ?? .simplifiedChinese
     }
 
-    /// `auto` 模式下实际会走哪条腿 —— 用户最想知道的就是这个。
-    private var effectiveEngineLabel: String {
-        TranslationPrefs.usesLLM ? "大模型" : "系统端上"
-    }
-
     var body: some View {
         Form {
-            Section {
-                Picker("引擎", selection: $engineRaw) {
-                    ForEach(TranslationEngine.allCases) { option in
-                        Text(option.title).tag(option.rawValue)
-                    }
-                }
-                HStack {
-                    Text("当前生效")
-                    Spacer()
-                    Text(effectiveEngineLabel)
-                        .foregroundColor(.secondary)
-                }
-                Text(engine.detail)
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            } header: {
-                Text("引擎")
-            } footer: {
-                Text("「自动」= 下面填了接口就用大模型，没填就用系统端上模型。这样临时清空 Key 也不会变成点翻译没反应。")
-            }
-
             Section {
                 TextField("接口地址", text: $baseURL)
                     .textInputAutocapitalization(.never)
@@ -123,7 +88,7 @@ struct TranslationSettingsView: View {
             } header: {
                 Text("大模型接口")
             } footer: {
-                Text("OpenAI 兼容的 `/chat/completions` 接口，填到 `/v1` 为止就行，剩下的自动拼。\n例如 DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`；OpenAI：`https://api.openai.com/v1` + `gpt-4o-mini`；本地 Ollama：`http://192.168.2.144:11434/v1` + 模型名。\n\n⚠️ 走大模型时，识别出的台词**文字**会发到这个接口（图片不会，图片从来不出手机）。不想外发就把引擎切到「系统端上翻译」。")
+                Text("OpenAI 兼容的 `/chat/completions` 接口，填到 `/v1` 为止就行，剩下的自动拼。\n例如 DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`；OpenAI：`https://api.openai.com/v1` + `gpt-4o-mini`；本地 Ollama：`http://192.168.2.144:11434/v1` + 模型名。\n\n⚠️ 翻译时识别出的台词**文字**会发到这个接口（图片不会，图片从来不出手机）。没配接口时点翻译会提示先来这里填。")
             }
 
             Section {
@@ -174,10 +139,20 @@ struct TranslationSettingsView: View {
                     }
                     Slider(value: $fontSize, in: 10...22, step: 1)
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("译文卡片透明度")
+                        Spacer()
+                        Text("\(Int(cardOpacity * 100))%")
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: $cardOpacity, in: 0.2...1.0, step: 0.05)
+                }
             } header: {
                 Text("显示")
             } footer: {
-                Text("字号是「不缩放时」的大小。放大看画面时卡片会按比例缩，屏幕上的视觉大小保持不变。")
+                Text("字号是「不缩放时」的大小。放大看画面时卡片会按比例缩，屏幕上的视觉大小保持不变。透明度指卡片底色，调低能透出底下的原图。")
             }
 
             Section {

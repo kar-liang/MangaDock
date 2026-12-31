@@ -366,7 +366,7 @@ struct WebtoonReaderView: UIViewRepresentable {
         func syncTranslationLayers() {
             guard let contentView, let scrollView else { return }
 
-            guard TranslationPrefs.isEnabled else {
+            guard parent.model.translationEnabled else {
                 translationCanvases.values.forEach { $0.removeFromSuperview() }
                 translationCanvases.removeAll()
                 return
@@ -374,13 +374,13 @@ struct WebtoonReaderView: UIViewRepresentable {
 
             let zoom = max(scrollView.zoomScale, 0.05)
             let fontSize = TranslationPrefs.fontSize
-            let chapter = parent.model.currentItem.url
+            let chapterID = parent.model.translationChapterID
             var wanted: Set<Int> = []
 
             // 只给「图已经出来了」的页建画布：没图的页还没进可视区，
             // 提前挂上去纯属浪费。
             for index in pageViews.indices where pageViews[index].image != nil {
-                let key = TranslationService.key(chapter: chapter, page: index)
+                let key = TranslationService.key(chapterID: chapterID, page: index)
                 let state = parent.translation.state(for: key)
                 guard state.isVisible else { continue }
                 wanted.insert(index)
@@ -397,6 +397,7 @@ struct WebtoonReaderView: UIViewRepresentable {
                 let frame = pageViews[index].frame
                 canvas.frame = frame
                 canvas.baseFontSize = fontSize
+                canvas.cardOpacity = TranslationPrefs.cardOpacity
                 canvas.zoomScale = zoom
                 canvas.placed = state.blocks.compactMap { block in
                     guard block.isTranslated else { return nil }
@@ -419,12 +420,12 @@ struct WebtoonReaderView: UIViewRepresentable {
         /// 一直停在「识别文字…」，因为每一页都在排队等 GPU。
         /// 现在改成只翻当前页，滚动到下一页再翻下一页，串行推进。
         func requestCurrentPageTranslation() {
-            guard TranslationPrefs.isEnabled, TranslationPrefs.autoTranslate else { return }
+            guard parent.model.translationEnabled, TranslationPrefs.autoTranslate else { return }
             guard pageCount > 0 else { return }
 
             let index = min(max(parent.model.index, 0), pageCount - 1)
-            let chapter = parent.model.currentItem.url
-            let key = TranslationService.key(chapter: chapter, page: index)
+            let chapterID = parent.model.translationChapterID
+            let key = TranslationService.key(chapterID: chapterID, page: index)
             let phase = parent.translation.state(for: key).phase
             let attempts = translationAttempts[index] ?? 0
 
@@ -451,7 +452,7 @@ struct WebtoonReaderView: UIViewRepresentable {
                     self.translationAttempts[index] = attempts
                     return
                 }
-                await TranslationService.shared.translate(chapter: chapter,
+                await TranslationService.shared.translate(chapterID: chapterID,
                                                           page: index,
                                                           data: data)
             }
@@ -470,10 +471,10 @@ struct WebtoonReaderView: UIViewRepresentable {
             prefetchTask = nil
 
             let count = TranslationPrefs.prefetchCount
-            guard TranslationPrefs.isEnabled, count > 0 else { return }
+            guard parent.model.translationEnabled, count > 0 else { return }
             let total = pageCount
             guard total > 0 else { return }
-            let chapter = parent.model.currentItem.url
+            let chapterID = parent.model.translationChapterID
 
             prefetchTask = Task { [weak self] in
                 for offset in 1...count {
@@ -482,13 +483,13 @@ struct WebtoonReaderView: UIViewRepresentable {
                     let target = page + offset
                     guard target >= 0, target < total else { return }
 
-                    let key = TranslationService.key(chapter: chapter, page: target)
+                    let key = TranslationService.key(chapterID: chapterID, page: target)
                     // 只推进没开始过的页，失败页不重试（省 token）。
                     guard TranslationService.shared.state(for: key).phase == .idle else { continue }
 
                     guard let data = await self.parent.model.rawPageData(at: target) else { continue }
                     if Task.isCancelled { return }
-                    await TranslationService.shared.translate(chapter: chapter,
+                    await TranslationService.shared.translate(chapterID: chapterID,
                                                               page: target,
                                                               data: data)
                 }

@@ -15,10 +15,10 @@ struct ComicPageView: View {
     @State private var loadedGeneration = 0
     /// 放大后隐藏译文层：此刻用户是想看原图细节，盖一层卡片纯属碍事。
     @State private var isZoomed = false
-    @AppStorage(TranslationPrefs.enabledKey) private var translationEnabled = false
+    private var translationEnabled: Bool { model.translationEnabled }
 
     private var pageKey: String {
-        TranslationService.key(chapter: model.currentItem.url, page: index)
+        TranslationService.key(chapterID: model.translationChapterID, page: index)
     }
 
     private var pageState: PageTranslationState {
@@ -90,7 +90,7 @@ struct ComicPageView: View {
         guard translationEnabled, TranslationPrefs.autoTranslate, image != nil else { return }
         if pageState.phase == .ready { return }
         guard let data = await model.rawPageData(at: index) else { return }
-        await translation.translate(chapter: model.currentItem.url, page: index, data: data)
+        await translation.translate(chapterID: model.translationChapterID, page: index, data: data)
     }
 
     // MARK: - 页面

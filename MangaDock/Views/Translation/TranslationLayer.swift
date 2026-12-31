@@ -13,12 +13,14 @@ struct TranslationLayer: UIViewRepresentable {
     func makeUIView(context: Context) -> TranslationCanvasView {
         let view = TranslationCanvasView()
         view.baseFontSize = fontSize
+        view.cardOpacity = TranslationPrefs.cardOpacity
         view.zoomScale = zoomScale
         return view
     }
 
     func updateUIView(_ view: TranslationCanvasView, context: Context) {
         view.baseFontSize = fontSize
+        view.cardOpacity = TranslationPrefs.cardOpacity
         view.zoomScale = zoomScale
         guard size.width > 1, size.height > 1 else {
             view.placed = []

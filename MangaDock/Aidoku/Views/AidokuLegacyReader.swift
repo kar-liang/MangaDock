@@ -52,6 +52,10 @@ struct AidokuLegacyReaderView: View {
             items: items,
             startIndex: startIndex,
             startPage: startPage,
+            seriesKey: "aidoku://\(source.id)/\(manga.key)",
+            chapterIDs: chapters.map {
+                "aidoku://\(source.id)/\(manga.key)/\($0.key)"
+            },
             prepare: { [runner, manga, chapters, source] index in
                 // 已下载章节本地优先，断网可读
                 if let files = await AidokuDownloadStore.shared

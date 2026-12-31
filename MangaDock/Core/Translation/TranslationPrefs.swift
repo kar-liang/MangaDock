@@ -1,7 +1,6 @@
 import Foundation
 
-/// 目标语言。全走 Apple 端上模型，可选集合跟着系统走，
-/// 这里只列中日英韩四个方向 —— 老大看的就是这四种原文。
+/// 目标语言。只走大模型翻译，这里列中日英韩四个方向。
 enum TranslationTarget: String, CaseIterable, Identifiable {
     case simplifiedChinese = "zh-Hans"
     case traditionalChinese = "zh-Hant"
@@ -63,42 +62,19 @@ enum TranslationSourceHint: String, CaseIterable, Identifiable {
     }
 }
 
-/// 翻译引擎。
-///
-/// `auto` 是默认：配了 API 就用大模型，没配就退回端上 —— 这样即使用户
-/// 临时清空了 Key，也不会变成"点翻译没反应"。
-enum TranslationEngine: String, CaseIterable, Identifiable {
-    case auto, llm, onDevice
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .auto: return "自动（有 Key 用大模型）"
-        case .llm: return "大模型"
-        case .onDevice: return "系统端上翻译"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .auto: return "配好接口就走大模型，没配就走系统端上模型"
-        case .llm: return "质量最好，但台词文字会发到你填的那个接口"
-        case .onDevice: return "完全离线，不出设备；质量一般，长句会翻得生硬"
-        }
-    }
-}
-
 /// 翻译相关的偏好，全部走 UserDefaults，和项目里其它设置一个路子。
 /// 例外是 API Key —— 那个进 Keychain，不落 UserDefaults。
 enum TranslationPrefs {
-    static let enabledKey = "mangadock.translate.enabled"
+    /// 按部记忆的翻译开关：存开着翻译的 seriesKey 集合。
+    /// 全局开关不要记忆（Yuan 2026-12-31 定）：换一部漫画默认关，
+    /// 同一部再打开恢复它自己的开关。
+    static let enabledSeriesKey = "mangadock.translate.enabledSeries"
     static let autoKey = "mangadock.translate.auto"
     static let targetKey = "mangadock.translate.target"
     static let sourceKey = "mangadock.translate.source"
     static let fontSizeKey = "mangadock.translate.fontSize"
+    static let cardOpacityKey = "mangadock.translate.cardOpacity"
     static let refineKey = "mangadock.translate.refine"
-    static let engineKey = "mangadock.translate.engine"
     static let baseURLKey = "mangadock.translate.baseURL"
     static let modelKey = "mangadock.translate.model"
     static let prefetchKey = "mangadock.translate.prefetch"
@@ -107,8 +83,19 @@ enum TranslationPrefs {
     /// Keychain 里的账号名。Key 本身不写进 UserDefaults、不写进任何日志。
     private static let apiKeyAccount = "translate.apiKey"
 
-    static var isEnabled: Bool {
-        UserDefaults.standard.bool(forKey: enabledKey)
+    static func isEnabled(seriesKey: String) -> Bool {
+        let list = UserDefaults.standard.stringArray(forKey: enabledSeriesKey) ?? []
+        return list.contains(seriesKey)
+    }
+
+    static func setEnabled(_ on: Bool, seriesKey: String) {
+        var list = UserDefaults.standard.stringArray(forKey: enabledSeriesKey) ?? []
+        if on {
+            if !list.contains(seriesKey) { list.append(seriesKey) }
+        } else {
+            list.removeAll { $0 == seriesKey }
+        }
+        UserDefaults.standard.set(list, forKey: enabledSeriesKey)
     }
 
     /// 打开翻译后翻页自动翻下一页。默认开 —— 手动逐页点太累。
@@ -132,6 +119,13 @@ enum TranslationPrefs {
     static var fontSize: CGFloat {
         let stored = UserDefaults.standard.double(forKey: fontSizeKey)
         return stored > 0 ? CGFloat(stored) : 14
+    }
+
+    /// 译文卡片底色不透明度（0.2–1，默认 0.90）。调低能透出原图。
+    static var cardOpacity: CGFloat {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: cardOpacityKey) == nil { return 0.90 }
+        return min(1, max(0.2, CGFloat(defaults.double(forKey: cardOpacityKey))))
     }
 
     /// 是否对小字区域做裁剪放大二次识别。慢一些，但小气泡明显更准。
@@ -159,12 +153,7 @@ enum TranslationPrefs {
         return max(0, min(defaults.integer(forKey: prefetchCountKey), 5))
     }
 
-    // MARK: - 引擎
-
-    static var engine: TranslationEngine {
-        let raw = UserDefaults.standard.string(forKey: engineKey) ?? ""
-        return TranslationEngine(rawValue: raw) ?? .auto
-    }
+    // MARK: - 大模型接口（唯一引擎，Yuan 2026-12-31 定）
 
     static var llmBaseURL: String {
         UserDefaults.standard.string(forKey: baseURLKey) ?? ""
@@ -187,12 +176,4 @@ enum TranslationPrefs {
         LLMConfig(baseURL: llmBaseURL, apiKey: llmAPIKey, model: llmModel)
     }
 
-    /// 这一页到底该用哪个引擎。
-    static var usesLLM: Bool {
-        switch engine {
-        case .llm: return true
-        case .onDevice: return false
-        case .auto: return llmConfig.isConfigured
-        }
-    }
 }

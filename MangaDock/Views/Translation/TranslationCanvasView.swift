@@ -39,6 +39,14 @@ final class TranslationCanvasView: UIView {
         }
     }
 
+    /// 卡片底色不透明度，设置里可调（默认 0.90）。
+    var cardOpacity: CGFloat = 0.90 {
+        didSet {
+            guard abs(cardOpacity - oldValue) > 0.001 else { return }
+            rebuild()
+        }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false     // 绝不能挡住翻页/缩放手势
@@ -91,7 +99,7 @@ final class TranslationCanvasView: UIView {
         label.numberOfLines = 0
         label.textAlignment = .center
         label.textColor = UIColor.black.withAlphaComponent(0.92)
-        label.backgroundColor = UIColor.white.withAlphaComponent(0.90)
+        label.backgroundColor = UIColor.white.withAlphaComponent(cardOpacity)
         label.layer.cornerRadius = max(3, startSize * 0.32)
         label.layer.masksToBounds = true
         label.layer.borderWidth = max(0.5, 1 / max(zoomScale, 0.5))

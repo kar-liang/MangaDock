@@ -17,6 +17,11 @@ struct AidokuReaderContext {
     var items: [WebDAVItem]
     var startIndex: Int
     var startPage: Int
+    /// 本部漫画的稳定 ID（aidoku://源/漫画key）：翻译开关按部记忆用。
+    var seriesKey: String
+    /// 每章的稳定 ID（与 items 同序，含 mangaKey+chapterKey）：
+    /// 翻译缓存键用。items 的 url 只有源+序号，同源不同漫画会串。
+    var chapterIDs: [String]
     var prepare: (Int) async throws -> ComicPageSource
     var onProgress: (Int, Int) -> Void
 }
@@ -41,6 +46,8 @@ final class ReaderModel: ObservableObject {
     /// Bumped whenever the enhance mode (on/off or 2x/4x) changes, so visible
     /// pages know to drop their decoded image and re-render.
     @Published private(set) var enhanceGeneration = 0
+    /// 翻译开关：按部记忆，换一部默认关、同一部恢复（Yuan 2026-12-31 定）。
+    @Published private(set) var translationEnabled: Bool
 
     private var source: ComicPageSource?
     private var client: RemoteClient?
@@ -52,12 +59,35 @@ final class ReaderModel: ObservableObject {
     init(item: WebDAVItem, aidoku: AidokuReaderContext? = nil) {
         currentItem = item
         self.aidoku = aidoku
+        translationEnabled = TranslationPrefs.isEnabled(
+            seriesKey: aidoku?.seriesKey
+                ?? item.url.deletingLastPathComponent().absoluteString)
         imageCache.countLimit = 12
         // Budget by BYTES, not by entry count: one 2200px webtoon page is
         // ~25 MB decoded, so "10 items" could mean 250 MB and iOS would start
         // killing caches behind our back (which is one source of the black
         // flash mid-scroll).
         imageCache.totalCostLimit = 240 * 1024 * 1024
+    }
+
+    /// 本部漫画 ID：图源走 context，WebDAV/Komga 用章节所在文件夹
+    /// （本 App 里一部漫画就是一个文件夹）。翻译开关、画质增强共用。
+    var seriesKey: String {
+        aidoku?.seriesKey
+            ?? currentItem.url.deletingLastPathComponent().absoluteString
+    }
+
+    /// 当前章的翻译缓存 ID。
+    var translationChapterID: String {
+        if let aidoku, aidoku.chapterIDs.indices.contains(seriesIndex) {
+            return aidoku.chapterIDs[seriesIndex]
+        }
+        return currentItem.url.absoluteString
+    }
+
+    func setTranslationEnabled(_ on: Bool) {
+        translationEnabled = on
+        TranslationPrefs.setEnabled(on, seriesKey: seriesKey)
     }
 
     func aspect(for position: Int) -> CGFloat {
@@ -113,8 +143,8 @@ final class ReaderModel: ObservableObject {
         guard changed else { return }
         enhance = on
         if let scale { aiScale = scale.rawValue }
-        PerComicPrefs.setEnhance(on, for: currentItem.url)
-        PerComicPrefs.setAIScale(aiScale, for: currentItem.url)
+        PerComicPrefs.setEnhance(on, forSeries: seriesKey)
+        PerComicPrefs.setAIScale(aiScale, forSeries: seriesKey)
         imageCache.removeAllObjects()
         prewarming.removeAll()
         pageTasks.removeAll()
@@ -392,10 +422,10 @@ final class ReaderModel: ObservableObject {
         pageTasks.removeAll()
         downloadProgress = nil
         chapterError = nil
-        // Per-comic enhance/scale, falling back to the global defaults.
-        enhance = PerComicPrefs.enhanceEnabled(for: item.url,
+        // 画质增强按部记忆（与翻译开关一样），没记过跟全局默认。
+        enhance = PerComicPrefs.enhanceEnabled(forSeries: seriesKey,
                                                default: UserDefaults.standard.bool(forKey: enhanceDefaultsKey))
-        aiScale = PerComicPrefs.aiScale(for: item.url,
+        aiScale = PerComicPrefs.aiScale(forSeries: seriesKey,
                                         default: ImageEnhancer.aiScale.rawValue)
     }
 

@@ -1,5 +1,4 @@
 import SwiftUI
-import Translation
 
 struct ReaderView: View {
     @StateObject private var model: ReaderModel
@@ -23,7 +22,8 @@ struct ReaderView: View {
     /// 分页模式当前页是否处于放大状态（放大时左右点击不翻页）。
     @State private var isPageZoomed = false
     @AppStorage("mangadock.readerMode") private var defaultReaderMode = ReaderMode.paged.rawValue
-    @AppStorage(TranslationPrefs.enabledKey) private var translationEnabled = false
+    /// 翻译开关在 model 上，按部记忆。
+    private var translationEnabled: Bool { model.translationEnabled }
     /// 预载翻译的串行任务。翻页时取消重排，一次只推进一页。
     @State private var prefetchTask: Task<Void, Never>?
 
@@ -93,14 +93,9 @@ struct ReaderView: View {
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(!showBars)
         .task { await reload() }
-        // TranslationSession 只能由这个修饰符交进来，拿不到实例就翻不了。
-        // 配置变了 SwiftUI 会取消旧闭包、重启新的，run() 内部对此有兜底。
-        .translationTask(translation.configuration) { session in
-            await translation.run(session: session)
-        }
         .onChange(of: model.currentItem.url) { _ in
             // 换章：把上一话的页面状态清掉，不然读几百话会把内存攒满。
-            translation.trim(keepingChapter: model.currentItem.url)
+            translation.trim(keepingChapterID: model.translationChapterID)
         }
         .sheet(isPresented: $showChapterList) {
             ReaderChapterListView(chapters: model.series,
@@ -544,7 +539,7 @@ struct ReaderView: View {
 
     private var currentPageKey: String {
         let page = min(max(model.index, 0), max(0, model.pageCount - 1))
-        return TranslationService.key(chapter: model.currentItem.url, page: page)
+        return TranslationService.key(chapterID: model.translationChapterID, page: page)
     }
 
     private var currentPagePhase: TranslationPhase {
@@ -587,7 +582,7 @@ struct ReaderView: View {
     }
 
     private func toggleTranslation() {
-        translationEnabled.toggle()
+        model.setTranslationEnabled(!translationEnabled)
         guard translationEnabled else {
             prefetchTask?.cancel()
             prefetchTask = nil
@@ -609,7 +604,7 @@ struct ReaderView: View {
         guard translationEnabled, count > 0 else { return }
         let total = model.pageCount
         guard total > 0 else { return }
-        let chapter = model.currentItem.url
+        let chapterID = model.translationChapterID
 
         prefetchTask = Task {
             for offset in 1...count {
@@ -617,14 +612,14 @@ struct ReaderView: View {
                 let target = page + offset
                 guard target >= 0, target < total else { return }
 
-                let key = TranslationService.key(chapter: chapter, page: target)
+                let key = TranslationService.key(chapterID: chapterID, page: target)
                 // 只推进「还没开始过」的页：翻好的跳过、正在翻的跳过、
                 // 失败过的也跳过 —— 预载不该拿失败页反复重试烧 token。
                 guard translation.state(for: key).phase == .idle else { continue }
 
                 guard let data = await model.rawPageData(at: target) else { continue }
                 if Task.isCancelled { return }
-                await translation.translate(chapter: chapter, page: target, data: data)
+                await translation.translate(chapterID: chapterID, page: target, data: data)
             }
         }
     }
@@ -633,7 +628,7 @@ struct ReaderView: View {
         guard model.pageCount > 0 else { return }
         let page = min(max(model.index, 0), model.pageCount - 1)
         guard let data = await model.rawPageData(at: page) else { return }
-        await translation.translate(chapter: model.currentItem.url,
+        await translation.translate(chapterID: model.translationChapterID,
                                     page: page,
                                     data: data,
                                     force: force)
