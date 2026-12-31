@@ -70,10 +70,13 @@ final class AidokuSourceRunner {
         do {
             let result = try await searchUncached(
                 query: query, page: page, filters: filters)
+            // 空结果不缓存：首次没加载出来会永久空下去
+            if !result.entries.isEmpty {
             AidokuDataCache.shared.write(
                 SearchCache(entries: result.entries,
                             hasNextPage: result.hasNextPage),
                 key: cacheKey)
+            }
             return result
         } catch {
             if let stale = AidokuDataCache.shared.readStale(

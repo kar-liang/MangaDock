@@ -171,6 +171,7 @@ struct AidokuSourceBrowseView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if entries.isEmpty {
+            ScrollView {
             VStack(spacing: 10) {
                 Image(systemName: "tray")
                     .font(.system(size: 36, weight: .light))
@@ -183,7 +184,9 @@ struct AidokuSourceBrowseView: View {
                     .multilineTextAlignment(.center)
             }
             .padding(.horizontal, 32)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 400)
+            }
+            .refreshable { await reload(forceRefresh: true) }
         } else {
             grid
         }
