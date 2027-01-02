@@ -182,8 +182,12 @@ final class AidokuSourceStore: ObservableObject {
 
     // MARK: 书架与进度
 
+    /// 主书架或隐私书架里有都算已加入：隐私里的漫画详情页不该再显示
+    /// 「加入书架」，进度也要照常记（Yuan 2027-01-02 报）。
     func isOnShelf(sourceID: String, mangaKey: String) -> Bool {
         shelf.contains(where: {
+            $0.sourceID == sourceID && $0.mangaKey == mangaKey
+        }) || privateShelf.contains(where: {
             $0.sourceID == sourceID && $0.mangaKey == mangaKey
         })
     }
@@ -214,28 +218,36 @@ final class AidokuSourceStore: ObservableObject {
     func progress(sourceID: String, mangaKey: String) -> AidokuShelfEntry? {
         shelf.first(where: {
             $0.sourceID == sourceID && $0.mangaKey == mangaKey
+        }) ?? privateShelf.first(where: {
+            $0.sourceID == sourceID && $0.mangaKey == mangaKey
         })
     }
 
-    /// 记录阅读进度。只更新已手动加入书架的条目，不自动进书架
-    /// （Yuan 2026-12-30 定）。写盘节流 2 秒。
+    /// 记录阅读进度。只更新已手动加入书架的条目（含隐私书架），
+    /// 不自动进书架（Yuan 2026-12-30 定）。写盘节流 2 秒。
     func recordProgress(sourceID: String, manga: AidokuManga,
                         chapter: AidokuChapter, page: Int) {
-        if let index = shelf.firstIndex(where: {
-            $0.sourceID == sourceID && $0.mangaKey == manga.key
-        }) {
-            shelf[index].title = manga.title
-            if let cover = manga.cover { shelf[index].cover = cover }
-            shelf[index].chapterKey = chapter.key
-            shelf[index].chapterTitle = chapter.displayTitle
-            shelf[index].page = page
-            shelf[index].updatedAt = Date()
-            let entry = shelf.remove(at: index)
-            shelf.insert(entry, at: 0)
+        func update(_ list: inout [AidokuShelfEntry]) -> Bool {
+            guard let index = list.firstIndex(where: {
+                $0.sourceID == sourceID && $0.mangaKey == manga.key
+            }) else { return false }
+            list[index].title = manga.title
+            if let cover = manga.cover { list[index].cover = cover }
+            list[index].chapterKey = chapter.key
+            list[index].chapterTitle = chapter.displayTitle
+            list[index].page = page
+            list[index].updatedAt = Date()
+            let entry = list.remove(at: index)
+            list.insert(entry, at: 0)
+            return true
         }
+        let inPrivate = !update(&shelf) && update(&privateShelf)
         if Date().timeIntervalSince(lastProgressSave) > 2 {
             lastProgressSave = Date()
             saveShelf()
+            if inPrivate {
+                Self.saveJSON(privateShelf, file: "private-shelf.json")
+            }
         }
     }
 

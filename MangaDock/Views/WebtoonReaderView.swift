@@ -124,6 +124,7 @@ struct WebtoonReaderView: UIViewRepresentable {
         private var loadingTasks: [Int: Task<Void, Never>] = [:]
         /// 加载失败（拿不到图）的页。不记下来的话转圈会永远停不下来。
         private var failedPages: Set<Int> = []
+        private var loadRetries: [Int: Int] = [:]
         /// 悬浮在可视区中心的转圈。不挂在某一页上：条漫单页可能比屏幕还高，
         /// 挂在页面中心的话转圈会跑到屏幕外面去。
         private var indicator: UIActivityIndicatorView?
@@ -169,6 +170,7 @@ struct WebtoonReaderView: UIViewRepresentable {
             loadingTasks.values.forEach { $0.cancel() }
             loadingTasks.removeAll()
             failedPages.removeAll()
+            loadRetries.removeAll()
             // 换章：上一话的译文画布全部丢掉，不然会浮在新页面上。
             translationCanvases.values.forEach { $0.removeFromSuperview() }
             translationCanvases.removeAll()
@@ -300,10 +302,19 @@ struct WebtoonReaderView: UIViewRepresentable {
 
             guard last >= first else { return }
 
-            // 卸载范围外的页。
+            // 卸载范围外的页。失败标记一并清掉：滚回来时重新尝试，
+            // 不然偶发解码失败的页会永久空白（Yuan 2027-01-02 报）。
             for i in loadedPages where i < first || i > last {
                 pageViews[i].image = nil
                 loadedPages.remove(i)
+            }
+            for i in failedPages where i < first || i > last {
+                failedPages.remove(i)
+            }
+            // 范围外的在途加载取消掉，别跟可见页抢解码。
+            for (i, task) in loadingTasks where i < first - 3 || i > last + 3 {
+                task.cancel()
+                loadingTasks[i] = nil
             }
 
             // 加载范围内的页。
@@ -336,11 +347,21 @@ struct WebtoonReaderView: UIViewRepresentable {
                 guard !Task.isCancelled else { return }
                 self.loadingTasks[index] = nil
                 guard let image, index < self.pageViews.count else {
-                    // 拿不到图：记下来，别让它一直吊着转圈。
-                    self.failedPages.insert(index)
-                    self.refreshIndicator()
+                    // 拿不到图：先自动重试两次（快速滑动时解码拥堵
+                    // 偶发失败，已下载的页重试基本能成），还不行才记失败。
+                    let tries = (self.loadRetries[index] ?? 0) + 1
+                    self.loadRetries[index] = tries
+                    if tries <= 2 {
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        guard !Task.isCancelled else { return }
+                        self.loadPage(index)
+                    } else {
+                        self.failedPages.insert(index)
+                        self.refreshIndicator()
+                    }
                     return
                 }
+                self.loadRetries[index] = nil
                 self.pageViews[index].image = image
                 self.loadedPages.insert(index)
                 diagAsync("paint", "webtoon p\(index + 1)/\(self.pageCount) ready")

@@ -169,27 +169,86 @@ enum TranslationPrefs {
         return max(0, min(defaults.integer(forKey: prefetchCountKey), 5))
     }
 
-    // MARK: - 大模型接口（唯一引擎，Yuan 2026-12-31 定）
+    // MARK: - 大模型接口（唯一引擎；多配置，Yuan 2027-01-02 定）
 
-    static var llmBaseURL: String {
-        UserDefaults.standard.string(forKey: baseURLKey) ?? ""
+    /// 一套接口配置：名称/地址/模型存 UserDefaults，Key 按配置 ID
+    /// 分开存 Keychain。翻译用当前选中的那套。
+    struct LLMProfile: Codable, Identifiable, Equatable {
+        var id: String
+        var name: String
+        var baseURL: String
+        var model: String
     }
 
-    static var llmModel: String {
-        UserDefaults.standard.string(forKey: modelKey) ?? ""
+    static let llmProfilesKey = "mangadock.translate.llmProfiles"
+    static let llmSelectedProfileKey = "mangadock.translate.llmSelectedProfile"
+
+    /// 全部配置。首次读时把旧的单套配置（baseURL/model/Keychain 旧账号）
+    /// 迁成第一套，老用户无感。
+    static var llmProfiles: [LLMProfile] {
+        get {
+            let defaults = UserDefaults.standard
+            if let data = defaults.data(forKey: llmProfilesKey),
+               let list = try? JSONDecoder().decode([LLMProfile].self, from: data),
+               !list.isEmpty {
+                return list
+            }
+            let migrated = LLMProfile(
+                id: UUID().uuidString,
+                name: "默认",
+                baseURL: defaults.string(forKey: baseURLKey) ?? "",
+                model: defaults.string(forKey: modelKey) ?? "")
+            if let legacyKey = Keychain.load(account: apiKeyAccount), !legacyKey.isEmpty {
+                Keychain.save(legacyKey, account: apiKeyAccount(for: migrated.id))
+            }
+            defaults.set(migrated.id, forKey: llmSelectedProfileKey)
+            saveLLMProfiles([migrated])
+            return [migrated]
+        }
+        set { saveLLMProfiles(newValue) }
     }
 
-    static var llmAPIKey: String {
-        Keychain.load(account: apiKeyAccount) ?? ""
+    private static func saveLLMProfiles(_ list: [LLMProfile]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: llmProfilesKey)
+        }
     }
 
-    static func saveAPIKey(_ value: String) {
+    static var selectedLLMProfileID: String {
+        get {
+            UserDefaults.standard.string(forKey: llmSelectedProfileKey)
+                ?? llmProfiles.first?.id ?? ""
+        }
+        set { UserDefaults.standard.set(newValue, forKey: llmSelectedProfileKey) }
+    }
+
+    static var selectedLLMProfile: LLMProfile {
+        let list = llmProfiles
+        return list.first(where: { $0.id == selectedLLMProfileID }) ?? list[0]
+    }
+
+    private static func apiKeyAccount(for profileID: String) -> String {
+        "translate.apiKey.\(profileID)"
+    }
+
+    static func llmAPIKey(for profileID: String) -> String {
+        Keychain.load(account: apiKeyAccount(for: profileID)) ?? ""
+    }
+
+    static func saveAPIKey(_ value: String, for profileID: String) {
         Keychain.save(value.trimmingCharacters(in: .whitespacesAndNewlines),
-                      account: apiKeyAccount)
+                      account: apiKeyAccount(for: profileID))
+    }
+
+    static func deleteAPIKey(for profileID: String) {
+        Keychain.save("", account: apiKeyAccount(for: profileID))
     }
 
     static var llmConfig: LLMConfig {
-        LLMConfig(baseURL: llmBaseURL, apiKey: llmAPIKey, model: llmModel)
+        let profile = selectedLLMProfile
+        return LLMConfig(baseURL: profile.baseURL,
+                         apiKey: llmAPIKey(for: profile.id),
+                         model: profile.model)
     }
 
 }

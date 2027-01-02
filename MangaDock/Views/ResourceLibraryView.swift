@@ -419,7 +419,9 @@ struct ResourceLibraryView: View {
 
     /// 本地导入的漫画（系统「文件」App 里拷进来的）也算一类资源，固定一张卡。
     private var localCard: some View {
-        NavigationLink(value: NavTarget.localLibrary) {
+        NavigationLink {
+            LocalLibraryView().hidesRootBar()
+        } label: {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)

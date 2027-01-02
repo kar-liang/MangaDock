@@ -134,6 +134,13 @@ struct ComicPageView: View {
         if let loaded = await model.image(at: index) {
             image = loaded
             diag("paint", "paged p\(index + 1)/\(model.pageCount) ready")
+            return
+        }
+        // 快速翻页时解码拥堵偶发失败，自动重试一次再报失败。
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        guard !Task.isCancelled, image == nil else { return }
+        if let loaded = await model.image(at: index) {
+            image = loaded
         } else {
             failed = true
         }

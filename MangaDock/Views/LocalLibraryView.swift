@@ -27,7 +27,11 @@ struct LocalLibraryView: View {
                         .foregroundColor(.secondary)
                 }
                 ForEach(items) { item in
-                    NavigationLink(value: NavTarget.comic(item)) {
+                    // 目标式链接：值式链接在这层点不动（Yuan 2027-01-02 报），
+                    // 直接给目标视图绕开 NavTarget 匹配。
+                    NavigationLink {
+                        ReaderView(item: item).hidesRootBar()
+                    } label: {
                         HStack(spacing: 12) {
                             Image(systemName: item.isPDF ? "doc.richtext" : "book.closed")
                                 .foregroundColor(.secondary)
@@ -51,8 +55,6 @@ struct LocalLibraryView: View {
         }
         .navigationTitle("本地文件")
         .navigationBarTitleDisplayMode(.inline)
-        // No .libraryNavigation(): FilesView already registered the NavTarget
-        // destinations; a duplicate registration broke pushes from here.
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.item],

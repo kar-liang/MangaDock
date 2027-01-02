@@ -14,10 +14,10 @@ struct TranslationSettingsView: View {
     @AppStorage(TranslationPrefs.prefetchKey) private var prefetchEnabled = true
     @AppStorage(TranslationPrefs.prefetchCountKey) private var prefetchCount = 2
 
-    @AppStorage(TranslationPrefs.baseURLKey) private var baseURL = ""
-    @AppStorage(TranslationPrefs.modelKey) private var model = ""
-
-    /// API Key 只在 Keychain 里，所以不能用 @AppStorage，走 @State 中转。
+    /// 多套接口配置，翻译用选中的那套。API Key 按套存 Keychain，
+    /// 走 @State 中转（不能用 @AppStorage）。
+    @State private var profiles: [TranslationPrefs.LLMProfile] = []
+    @State private var selectedProfileID = ""
     @State private var apiKey = ""
     @State private var revealKey = false
     @State private var testing = false
@@ -34,11 +34,53 @@ struct TranslationSettingsView: View {
     var body: some View {
         Form {
             Section {
-                TextField("接口地址", text: $baseURL)
+                ForEach(profiles) { profile in
+                    Button {
+                        selectProfile(profile.id)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(profile.name.isEmpty ? "未命名" : profile.name)
+                                    .foregroundColor(.primary)
+                                Text(profile.baseURL.isEmpty ? "未填地址" : profile.baseURL)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if profile.id == selectedProfileID {
+                                Image(systemName: "checkmark")
+                                    .foregroundColor(.orange)
+                                    .font(.body.weight(.semibold))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing) {
+                        if profiles.count > 1 {
+                            Button("删除", role: .destructive) {
+                                deleteProfile(profile.id)
+                            }
+                        }
+                    }
+                }
+                Button {
+                    addProfile()
+                } label: {
+                    Label("添加接口", systemImage: "plus")
+                }
+            } header: {
+                Text("大模型接口（翻译用打勾的那套）")
+            }
+
+            Section {
+                TextField("名称", text: profileBinding(\.name))
+                    .autocorrectionDisabled()
+                TextField("接口地址", text: profileBinding(\.baseURL))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .onSubmit { saveKey() }
 
                 HStack {
                     if revealKey {
@@ -59,7 +101,7 @@ struct TranslationSettingsView: View {
                     .buttonStyle(.plain)
                 }
 
-                TextField("模型名", text: $model)
+                TextField("模型名", text: profileBinding(\.model))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
@@ -74,7 +116,7 @@ struct TranslationSettingsView: View {
                         }
                     }
                 }
-                .disabled(testing || baseURL.isEmpty || apiKey.isEmpty || model.isEmpty)
+                .disabled(testing || selectedProfile.baseURL.isEmpty || apiKey.isEmpty || selectedProfile.model.isEmpty)
 
                 if let testMessage {
                     HStack(alignment: .top, spacing: 6) {
@@ -86,9 +128,9 @@ struct TranslationSettingsView: View {
                     }
                 }
             } header: {
-                Text("大模型接口")
+                Text("编辑「\(selectedProfile.name.isEmpty ? "未命名" : selectedProfile.name)」")
             } footer: {
-                Text("OpenAI 兼容的 `/chat/completions` 接口，填到 `/v1` 为止就行，剩下的自动拼。\n例如 DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`；OpenAI：`https://api.openai.com/v1` + `gpt-4o-mini`；本地 Ollama：`http://192.168.2.144:11434/v1` + 模型名。\n\n⚠️ 翻译时识别出的台词**文字**会发到这个接口（图片不会，图片从来不出手机）。没配接口时点翻译会提示先来这里填。")
+                Text("OpenAI 兼容的 `/chat/completions` 接口，填到 `/v1` 为止就行，剩下的自动拼。\n例如 DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`；OpenAI：`https://api.openai.com/v1` + `gpt-4o-mini`；本地 Ollama：`http://192.168.2.144:11434/v1` + 模型名。\n\n⚠️ 翻译时识别出的台词**文字**会发到选中的接口（图片不会，图片从来不出手机）。没配接口时点翻译会提示先来这里填。")
             }
 
             Section {
@@ -173,7 +215,9 @@ struct TranslationSettingsView: View {
         .navigationTitle("翻译")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            apiKey = TranslationPrefs.llmAPIKey
+            profiles = TranslationPrefs.llmProfiles
+            selectedProfileID = TranslationPrefs.selectedLLMProfileID
+            apiKey = TranslationPrefs.llmAPIKey(for: selectedProfileID)
             cacheSize = TranslationCache.formattedSize()
         }
         .onChange(of: apiKey) { _ in
@@ -191,8 +235,53 @@ struct TranslationSettingsView: View {
         }
     }
 
+    private var selectedProfile: TranslationPrefs.LLMProfile {
+        profiles.first(where: { $0.id == selectedProfileID })
+            ?? profiles.first
+            ?? TranslationPrefs.LLMProfile(id: "", name: "", baseURL: "", model: "")
+    }
+
+    /// 编辑选中套的字段，改完立刻落盘。
+    private func profileBinding(_ keyPath: WritableKeyPath<TranslationPrefs.LLMProfile, String>) -> Binding<String> {
+        Binding(
+            get: { selectedProfile[keyPath: keyPath] },
+            set: { value in
+                guard let index = profiles.firstIndex(where: { $0.id == selectedProfileID }) else { return }
+                profiles[index][keyPath: keyPath] = value
+                TranslationPrefs.llmProfiles = profiles
+            })
+    }
+
+    private func selectProfile(_ id: String) {
+        selectedProfileID = id
+        TranslationPrefs.selectedLLMProfileID = id
+        apiKey = TranslationPrefs.llmAPIKey(for: id)
+        testMessage = nil
+        testOK = nil
+    }
+
+    private func addProfile() {
+        let profile = TranslationPrefs.LLMProfile(
+            id: UUID().uuidString,
+            name: "接口 \(profiles.count + 1)",
+            baseURL: "", model: "")
+        profiles.append(profile)
+        TranslationPrefs.llmProfiles = profiles
+        selectProfile(profile.id)
+    }
+
+    private func deleteProfile(_ id: String) {
+        guard profiles.count > 1 else { return }
+        profiles.removeAll(where: { $0.id == id })
+        TranslationPrefs.llmProfiles = profiles
+        TranslationPrefs.deleteAPIKey(for: id)
+        if selectedProfileID == id, let first = profiles.first {
+            selectProfile(first.id)
+        }
+    }
+
     private func saveKey() {
-        TranslationPrefs.saveAPIKey(apiKey)
+        TranslationPrefs.saveAPIKey(apiKey, for: selectedProfileID)
     }
 
     private func runTest() async {
@@ -201,7 +290,7 @@ struct TranslationSettingsView: View {
         testOK = nil
         defer { testing = false }
 
-        let config = LLMConfig(baseURL: baseURL, apiKey: apiKey, model: model)
+        let config = LLMConfig(baseURL: selectedProfile.baseURL, apiKey: apiKey, model: selectedProfile.model)
         do {
             let sample = try await LLMTranslator.test(config: config, target: currentTarget)
             testOK = true
