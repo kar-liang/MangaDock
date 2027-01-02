@@ -91,7 +91,7 @@ struct ComicPageView: View {
         if pageState.phase == .ready { return }
         guard let data = await model.rawPageData(at: index) else { return }
         await translation.translate(chapterID: model.translationChapterID, page: index, data: data,
-                                    target: model.translationTarget)
+                                    sourceHint: model.translationSourceHint)
     }
 
     // MARK: - 页面

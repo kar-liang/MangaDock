@@ -48,8 +48,8 @@ final class ReaderModel: ObservableObject {
     @Published private(set) var enhanceGeneration = 0
     /// 翻译开关：按部记忆，换一部默认关、同一部恢复（Yuan 2026-12-31 定）。
     @Published private(set) var translationEnabled: Bool
-    /// 本部首选翻译语言：阅读界面里选、按部记忆，没选过跟全局设置。
-    @Published private(set) var translationTarget: TranslationTarget
+    /// 本部识别语言：阅读界面里选、按部记忆，没选过跟全局设置。
+    @Published private(set) var translationSourceHint: TranslationSourceHint
 
     private var source: ComicPageSource?
     private var client: RemoteClient?
@@ -64,7 +64,7 @@ final class ReaderModel: ObservableObject {
         let key = aidoku?.seriesKey
             ?? item.url.deletingLastPathComponent().absoluteString
         translationEnabled = TranslationPrefs.isEnabled(seriesKey: key)
-        translationTarget = TranslationPrefs.target(forSeries: key)
+        translationSourceHint = TranslationPrefs.sourceHint(forSeries: key)
         imageCache.countLimit = 12
         // Budget by BYTES, not by entry count: one 2200px webtoon page is
         // ~25 MB decoded, so "10 items" could mean 250 MB and iOS would start
@@ -93,9 +93,9 @@ final class ReaderModel: ObservableObject {
         TranslationPrefs.setEnabled(on, seriesKey: seriesKey)
     }
 
-    func setTranslationTarget(_ target: TranslationTarget) {
-        translationTarget = target
-        TranslationPrefs.setTarget(target, forSeries: seriesKey)
+    func setTranslationSourceHint(_ hint: TranslationSourceHint) {
+        translationSourceHint = hint
+        TranslationPrefs.setSourceHint(hint, forSeries: seriesKey)
     }
 
 

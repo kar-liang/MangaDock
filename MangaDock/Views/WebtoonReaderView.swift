@@ -455,7 +455,7 @@ struct WebtoonReaderView: UIViewRepresentable {
                 await TranslationService.shared.translate(chapterID: chapterID,
                                                           page: index,
                                                           data: data,
-                                                          target: self.parent.model.translationTarget)
+                                                          sourceHint: self.parent.model.translationSourceHint)
             }
         }
 
@@ -493,7 +493,7 @@ struct WebtoonReaderView: UIViewRepresentable {
                     await TranslationService.shared.translate(chapterID: chapterID,
                                                               page: target,
                                                               data: data,
-                                                              target: self.parent.model.translationTarget)
+                                                              sourceHint: self.parent.model.translationSourceHint)
                 }
             }
         }

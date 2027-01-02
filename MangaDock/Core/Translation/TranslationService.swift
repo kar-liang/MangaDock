@@ -63,7 +63,7 @@ final class TranslationService: ObservableObject {
     func translate(chapterID: String,
                    page: Int,
                    data: Data,
-                   target: TranslationTarget,
+                   sourceHint: TranslationSourceHint,
                    force: Bool = false) async {
         let key = Self.key(chapterID: chapterID, page: page)
         if inFlight.contains(key) { return }
@@ -71,6 +71,8 @@ final class TranslationService: ObservableObject {
 
         inFlight.insert(key)
         defer { inFlight.remove(key) }
+
+        let target = TranslationPrefs.target
 
         // 缓存优先：本地有就立刻显示，别让用户对着空白等识别。
         let cachedBlocks = force ? nil : TranslationCache.loadOCR(chapter: chapterID, page: page)
@@ -86,7 +88,7 @@ final class TranslationService: ObservableObject {
                 pages[key] = PageTranslationState(blocks: [], phase: .failed("这一页解不出图片"))
                 return
             }
-            let hint = TranslationPrefs.sourceHint
+            let hint = sourceHint
             let refine = TranslationPrefs.refineSmallText
             let result = await Self.recognizeWithTimeout(image: image, hint: hint, refine: refine)
             guard let result else {

@@ -1,12 +1,10 @@
 import Foundation
 
-/// 目标语言。只走大模型翻译，这里列中日英韩四个方向。
+/// 目标语言。只走大模型翻译，只保留中文（简/繁，Yuan 2027-01-02 定）。
+/// 旧版本存过的 en/ja/ko 读出来对不上枚举，自动落回简体。
 enum TranslationTarget: String, CaseIterable, Identifiable {
     case simplifiedChinese = "zh-Hans"
     case traditionalChinese = "zh-Hant"
-    case english = "en"
-    case japanese = "ja"
-    case korean = "ko"
 
     var id: String { rawValue }
 
@@ -14,9 +12,6 @@ enum TranslationTarget: String, CaseIterable, Identifiable {
         switch self {
         case .simplifiedChinese: return "简体中文"
         case .traditionalChinese: return "繁体中文"
-        case .english: return "English"
-        case .japanese: return "日本語"
-        case .korean: return "한국어"
         }
     }
 
@@ -25,7 +20,7 @@ enum TranslationTarget: String, CaseIterable, Identifiable {
 
 /// 原文语种提示。自动模式让 Vision 自己判断，指定模式在识别率上更稳。
 enum TranslationSourceHint: String, CaseIterable, Identifiable {
-    case auto, japanese, english, korean, chinese
+    case auto, japanese, english, korean, chinese, spanish
 
     var id: String { rawValue }
 
@@ -36,6 +31,7 @@ enum TranslationSourceHint: String, CaseIterable, Identifiable {
         case .english: return "英文优先"
         case .korean: return "韩文优先"
         case .chinese: return "中文优先"
+        case .spanish: return "西班牙语优先"
         }
     }
 
@@ -47,6 +43,7 @@ enum TranslationSourceHint: String, CaseIterable, Identifiable {
         case .english: return ["en-US"]
         case .korean: return ["ko-KR", "en-US"]
         case .chinese: return ["zh-Hans", "zh-Hant", "en-US"]
+        case .spanish: return ["es-ES", "en-US"]
         }
     }
 
@@ -58,6 +55,7 @@ enum TranslationSourceHint: String, CaseIterable, Identifiable {
         case .english: return "en-US"
         case .korean: return "ko-KR"
         case .chinese: return "zh-Hans"
+        case .spanish: return "es-ES"
         }
     }
 }
@@ -110,22 +108,22 @@ enum TranslationPrefs {
         return TranslationTarget(rawValue: raw) ?? .simplifiedChinese
     }
 
-    /// 按部记忆的首选翻译语言（Yuan 2027-01-02 定）：阅读界面里选，
-    /// 单本漫画单独设置，没选过的跟设置里的全局目标语言。
-    static let targetBySeriesKey = "mangadock.translate.targetBySeries"
+    /// 按部记忆的识别语言（Yuan 2027-01-02 定）：阅读界面里选，
+    /// 单本漫画单独设置，没选过的跟设置里的全局原文语种。
+    static let sourceHintBySeriesKey = "mangadock.translate.sourceHintBySeries"
 
-    static func target(forSeries seriesKey: String) -> TranslationTarget {
-        let map = UserDefaults.standard.dictionary(forKey: targetBySeriesKey) as? [String: String] ?? [:]
-        if let raw = map[seriesKey], let target = TranslationTarget(rawValue: raw) {
-            return target
+    static func sourceHint(forSeries seriesKey: String) -> TranslationSourceHint {
+        let map = UserDefaults.standard.dictionary(forKey: sourceHintBySeriesKey) as? [String: String] ?? [:]
+        if let raw = map[seriesKey], let hint = TranslationSourceHint(rawValue: raw) {
+            return hint
         }
-        return target
+        return sourceHint
     }
 
-    static func setTarget(_ target: TranslationTarget, forSeries seriesKey: String) {
-        var map = UserDefaults.standard.dictionary(forKey: targetBySeriesKey) as? [String: String] ?? [:]
-        map[seriesKey] = target.rawValue
-        UserDefaults.standard.set(map, forKey: targetBySeriesKey)
+    static func setSourceHint(_ hint: TranslationSourceHint, forSeries seriesKey: String) {
+        var map = UserDefaults.standard.dictionary(forKey: sourceHintBySeriesKey) as? [String: String] ?? [:]
+        map[seriesKey] = hint.rawValue
+        UserDefaults.standard.set(map, forKey: sourceHintBySeriesKey)
     }
 
     static var sourceHint: TranslationSourceHint {

@@ -576,16 +576,16 @@ struct ReaderView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(translationEnabled ? "关闭翻译" : "翻译这一页")
         .contextMenu {
-            // 本部首选翻译语言（按部记忆，不用去设置里改全局的）
-            Section("翻译语言（本部）") {
-                ForEach(TranslationTarget.allCases) { target in
+            // 本部识别语言（按部记忆，不用去设置里改全局的）
+            Section("识别语言（本部）") {
+                ForEach(TranslationSourceHint.allCases) { hint in
                     Button {
-                        pickTranslationTarget(target)
+                        pickTranslationSourceHint(hint)
                     } label: {
-                        if target == model.translationTarget {
-                            Label(target.title, systemImage: "checkmark")
+                        if hint == model.translationSourceHint {
+                            Label(hint.title, systemImage: "checkmark")
                         } else {
-                            Text(target.title)
+                            Text(hint.title)
                         }
                     }
                 }
@@ -611,11 +611,12 @@ struct ReaderView: View {
         }
     }
 
-    /// 换本部翻译语言：记下来，作废当前章内存状态，
-    /// 开着翻译就立刻按新语言重翻当前页并重排预载。
-    private func pickTranslationTarget(_ target: TranslationTarget) {
-        guard target != model.translationTarget else { return }
-        model.setTranslationTarget(target)
+    /// 换本部识别语言：记下来。旧识别结果是按旧语言认的，
+    /// 当前章缓存（识别+译文）一并清掉，开着翻译就立刻重认重翻。
+    private func pickTranslationSourceHint(_ hint: TranslationSourceHint) {
+        guard hint != model.translationSourceHint else { return }
+        model.setTranslationSourceHint(hint)
+        TranslationCache.clear(chapters: [model.translationChapterID])
         translation.invalidate(chapterIDs: [model.translationChapterID])
         guard translationEnabled else { return }
         Task { await translateCurrentPage() }
@@ -671,7 +672,7 @@ struct ReaderView: View {
                 guard let data = await model.rawPageData(at: target) else { continue }
                 if Task.isCancelled { return }
                 await translation.translate(chapterID: chapterID, page: target, data: data,
-                                                target: model.translationTarget)
+                                                sourceHint: model.translationSourceHint)
             }
         }
     }
@@ -683,7 +684,7 @@ struct ReaderView: View {
         await translation.translate(chapterID: model.translationChapterID,
                                     page: page,
                                     data: data,
-                                    target: model.translationTarget,
+                                    sourceHint: model.translationSourceHint,
                                     force: force)
     }
 
