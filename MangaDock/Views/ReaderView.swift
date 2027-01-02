@@ -26,6 +26,8 @@ struct ReaderView: View {
     private var translationEnabled: Bool { model.translationEnabled }
     /// 预载翻译的串行任务。翻页时取消重排，一次只推进一页。
     @State private var prefetchTask: Task<Void, Never>?
+    /// 清除当前章翻译缓存的确认弹窗。
+    @State private var confirmClearTranslationCache = false
 
     init(item: WebDAVItem, aidoku: AidokuReaderContext? = nil) {
         _model = StateObject(
@@ -574,12 +576,60 @@ struct ReaderView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(translationEnabled ? "关闭翻译" : "翻译这一页")
         .contextMenu {
+            // 本部首选翻译语言（按部记忆，不用去设置里改全局的）
+            Section("翻译语言（本部）") {
+                ForEach(TranslationTarget.allCases) { target in
+                    Button {
+                        pickTranslationTarget(target)
+                    } label: {
+                        if target == model.translationTarget {
+                            Label(target.title, systemImage: "checkmark")
+                        } else {
+                            Text(target.title)
+                        }
+                    }
+                }
+            }
             Button {
                 Task { await translateCurrentPage(force: true) }
             } label: {
                 Label("重新识别这一页", systemImage: "arrow.clockwise")
             }
+            Button(role: .destructive) {
+                confirmClearTranslationCache = true
+            } label: {
+                Label("清除本章翻译缓存", systemImage: "trash")
+            }
         }
+        .confirmationDialog("清除本章翻译缓存？",
+                            isPresented: $confirmClearTranslationCache,
+                            titleVisibility: .visible) {
+            Button("清除", role: .destructive) { clearSeriesTranslationCache() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("当前这一章的识别结果和译文（所有语言）都会删掉，下次打开重新识别、重新翻译。其他章节不受影响。")
+        }
+    }
+
+    /// 换本部翻译语言：记下来，作废当前章内存状态，
+    /// 开着翻译就立刻按新语言重翻当前页并重排预载。
+    private func pickTranslationTarget(_ target: TranslationTarget) {
+        guard target != model.translationTarget else { return }
+        model.setTranslationTarget(target)
+        translation.invalidate(chapterIDs: [model.translationChapterID])
+        guard translationEnabled else { return }
+        Task { await translateCurrentPage() }
+        schedulePrefetch(from: model.index)
+    }
+
+    /// 清当前章的翻译缓存（磁盘 + 内存），开着翻译就重翻当前页。
+    private func clearSeriesTranslationCache() {
+        let chapterIDs = [model.translationChapterID]
+        TranslationCache.clear(chapters: chapterIDs)
+        translation.invalidate(chapterIDs: chapterIDs)
+        guard translationEnabled else { return }
+        Task { await translateCurrentPage() }
+        schedulePrefetch(from: model.index)
     }
 
     private func toggleTranslation() {
@@ -620,7 +670,8 @@ struct ReaderView: View {
 
                 guard let data = await model.rawPageData(at: target) else { continue }
                 if Task.isCancelled { return }
-                await translation.translate(chapterID: chapterID, page: target, data: data)
+                await translation.translate(chapterID: chapterID, page: target, data: data,
+                                                target: model.translationTarget)
             }
         }
     }
@@ -632,6 +683,7 @@ struct ReaderView: View {
         await translation.translate(chapterID: model.translationChapterID,
                                     page: page,
                                     data: data,
+                                    target: model.translationTarget,
                                     force: force)
     }
 

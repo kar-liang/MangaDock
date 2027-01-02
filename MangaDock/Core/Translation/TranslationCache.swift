@@ -117,4 +117,15 @@ enum TranslationCache {
     static func clear() {
         try? FileManager.default.removeItem(at: directory)
     }
+
+    /// 清掉指定章节的全部缓存（OCR + 所有目标语言的译文）。
+    /// 阅读界面「清除本部翻译缓存」用：传入本部全部章节 ID。
+    static func clear(chapters: [String]) {
+        for chapter in chapters {
+            try? FileManager.default.removeItem(at: ocrURL(chapter: chapter))
+            for target in TranslationTarget.allCases {
+                try? FileManager.default.removeItem(at: textURL(chapter: chapter, target: target.rawValue))
+            }
+        }
+    }
 }

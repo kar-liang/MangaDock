@@ -63,6 +63,7 @@ final class TranslationService: ObservableObject {
     func translate(chapterID: String,
                    page: Int,
                    data: Data,
+                   target: TranslationTarget,
                    force: Bool = false) async {
         let key = Self.key(chapterID: chapterID, page: page)
         if inFlight.contains(key) { return }
@@ -70,8 +71,6 @@ final class TranslationService: ObservableObject {
 
         inFlight.insert(key)
         defer { inFlight.remove(key) }
-
-        let target = TranslationPrefs.target
 
         // 缓存优先：本地有就立刻显示，别让用户对着空白等识别。
         let cachedBlocks = force ? nil : TranslationCache.loadOCR(chapter: chapterID, page: page)
@@ -141,6 +140,18 @@ final class TranslationService: ObservableObject {
     @MainActor
     func clearState() {
         pages.removeAll()
+    }
+
+    /// 作废指定章节的内存状态与排队任务：换翻译语言、清缓存后调用，
+    /// 下次触发时按新语言/新缓存重新走。正在跑的那一页不打断，
+    /// 它落盘的是旧语言译文文件，不影响新语言读取。
+    @MainActor
+    func invalidate(chapterIDs: [String]) {
+        let prefixes = chapterIDs.map { $0 + "#" }
+        pages = pages.filter { entry in
+            !prefixes.contains { entry.key.hasPrefix($0) }
+        }
+        queue.removeAll { job in chapterIDs.contains(job.chapter) }
     }
 
     // MARK: - 队列

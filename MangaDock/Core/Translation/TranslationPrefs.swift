@@ -110,6 +110,24 @@ enum TranslationPrefs {
         return TranslationTarget(rawValue: raw) ?? .simplifiedChinese
     }
 
+    /// 按部记忆的首选翻译语言（Yuan 2027-01-02 定）：阅读界面里选，
+    /// 单本漫画单独设置，没选过的跟设置里的全局目标语言。
+    static let targetBySeriesKey = "mangadock.translate.targetBySeries"
+
+    static func target(forSeries seriesKey: String) -> TranslationTarget {
+        let map = UserDefaults.standard.dictionary(forKey: targetBySeriesKey) as? [String: String] ?? [:]
+        if let raw = map[seriesKey], let target = TranslationTarget(rawValue: raw) {
+            return target
+        }
+        return target
+    }
+
+    static func setTarget(_ target: TranslationTarget, forSeries seriesKey: String) {
+        var map = UserDefaults.standard.dictionary(forKey: targetBySeriesKey) as? [String: String] ?? [:]
+        map[seriesKey] = target.rawValue
+        UserDefaults.standard.set(map, forKey: targetBySeriesKey)
+    }
+
     static var sourceHint: TranslationSourceHint {
         let raw = UserDefaults.standard.string(forKey: sourceKey) ?? ""
         return TranslationSourceHint(rawValue: raw) ?? .auto

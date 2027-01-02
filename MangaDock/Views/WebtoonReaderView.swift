@@ -454,7 +454,8 @@ struct WebtoonReaderView: UIViewRepresentable {
                 }
                 await TranslationService.shared.translate(chapterID: chapterID,
                                                           page: index,
-                                                          data: data)
+                                                          data: data,
+                                                          target: self.parent.model.translationTarget)
             }
         }
 
@@ -491,7 +492,8 @@ struct WebtoonReaderView: UIViewRepresentable {
                     if Task.isCancelled { return }
                     await TranslationService.shared.translate(chapterID: chapterID,
                                                               page: target,
-                                                              data: data)
+                                                              data: data,
+                                                              target: self.parent.model.translationTarget)
                 }
             }
         }
